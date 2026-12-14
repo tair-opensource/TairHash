@@ -213,6 +213,17 @@ m_dictType tairhashDictType = {
     dictModuleValueDestructor /* val destructor */
 };
 
+/* How many times a write names each field. Its keys are the command's own arguments, which it
+ * neither copies nor frees, and each value is a count. */
+static m_dictType fieldCountDictType = {
+    dictModuleStrHash,       /* hash function */
+    NULL,                    /* key dup */
+    NULL,                    /* val dup */
+    dictModuleStrKeyCompare, /* key compare */
+    NULL,                    /* key destructor */
+    NULL                     /* val destructor */
+};
+
 static void tairHashTypeReleaseObject(struct tairHashObj *o) {
     m_dictRelease(o->hash);
     if (o->expire_index) {
@@ -640,6 +651,51 @@ static void abortWrite(RedisModuleCtx *ctx, RedisModuleKey *key, RedisModuleStri
     if (o) {
         delEmptyTairHashIfNeeded(ctx, key, keyname, o);
     }
+}
+
+/* Whether a write that increments a field's version once for each of its entries naming that
+ * field would take a version past LLONG_MAX. The entries' fields are argv[first], argv[first +
+ * step], ... below argc. Each field is checked against its own increments; counting them takes a
+ * dict, built only when some field is within the write's number of entries of the maximum. */
+static int versionsWouldOverflow(tairHashObj *o, RedisModuleString **argv, int argc, int first, int step) {
+    long long entries = (argc - first) / step;
+    int near_max = 0;
+    for (int i = first; i < argc; i += step) {
+        TairHashVal *val = (TairHashVal *)m_dictFetchValue(o->hash, argv[i]);
+        if (val != NULL && val->version > LLONG_MAX - entries) {
+            near_max = 1;
+            break;
+        }
+    }
+    if (!near_max) {
+        return 0;
+    }
+
+    dict *counts = m_dictCreate(&fieldCountDictType, NULL);
+    for (int i = first; i < argc; i += step) {
+        m_dictEntry *existing = NULL;
+        m_dictEntry *added = m_dictAddRaw(counts, argv[i], &existing);
+        if (added != NULL) {
+            dictSetUnsignedIntegerVal(added, 1);
+        } else {
+            dictSetUnsignedIntegerVal(existing, dictGetUnsignedIntegerVal(existing) + 1);
+        }
+    }
+
+    int overflow = 0;
+    m_dictIterator *di = m_dictGetIterator(counts);
+    m_dictEntry *de;
+    while ((de = m_dictNext(di)) != NULL) {
+        TairHashVal *val = (TairHashVal *)m_dictFetchValue(o->hash, dictGetKey(de));
+        long long increments = (long long)dictGetUnsignedIntegerVal(de);
+        if (val != NULL && val->version > LLONG_MAX - increments) {
+            overflow = 1;
+            break;
+        }
+    }
+    m_dictReleaseIterator(di);
+    m_dictRelease(counts);
+    return overflow;
 }
 
 /* fieldExpireIfNeeded for a read command, recording in *expired that the read found an expired field. */
@@ -1176,29 +1232,27 @@ int TairHashTypeHmset_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv
         return REDISMODULE_ERR;
     }
 
-    tairHashObj *tair_hash_obj = NULL;
-    if (type == REDISMODULE_KEYTYPE_EMPTY) {
-        tair_hash_obj = createTairHashTypeObject();
-        tair_hash_obj->key = RedisModule_CreateStringFromString(NULL, argv[1]);
-        RedisModule_ModuleTypeSetValue(key, TairHashType, tair_hash_obj);
-    } else {
-        tair_hash_obj = RedisModule_ModuleTypeGetValue(key);
-    }
-
-    /* Each pair increments the version of its field, a repeated field once per pair: reject
-     * the write before changing anything if that could take a version past LLONG_MAX. */
-    long long pairs = (argc - 2) / 2;
-    for (int i = 2; i < argc; i += 2) {
-        TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, argv[i]);
-        if (tair_hash_val != NULL && tair_hash_val->version > LLONG_MAX - pairs) {
+    int dbid = RedisModule_GetSelectedDb(ctx);
+    tairHashObj *tair_hash_obj = type == REDISMODULE_KEYTYPE_EMPTY ? NULL : RedisModule_ModuleTypeGetValue(key);
+    if (tair_hash_obj != NULL) {
+        /* An expired field is absent, so the write starts its version over. Each pair increments
+         * the version of its field: reject the write before changing anything if that would take
+         * one past LLONG_MAX. */
+        for (int i = 2; i < argc; i += 2) {
+            fieldExpireIfNeeded(ctx, dbid, argv[1], tair_hash_obj, argv[i], 0);
+        }
+        if (versionsWouldOverflow(tair_hash_obj, argv, argc, 2, 2)) {
+            abortWrite(ctx, key, argv[1], tair_hash_obj);
             RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_VERSION_OVERFLOW);
             return REDISMODULE_ERR;
         }
+    } else {
+        tair_hash_obj = createTairHashTypeObject();
+        tair_hash_obj->key = RedisModule_CreateStringFromString(NULL, argv[1]);
+        RedisModule_ModuleTypeSetValue(key, TairHashType, tair_hash_obj);
     }
 
-    int dbid = RedisModule_GetSelectedDb(ctx);
     for (int i = 2; i < argc; i += 2) {
-        fieldExpireIfNeeded(ctx, dbid, argv[1], tair_hash_obj, argv[i], 0);
         TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, argv[i]);
         if (tair_hash_val == NULL) {
             nokey = 1;
@@ -1245,7 +1299,6 @@ int TairHashTypeHmsetWithOpts_RedisCommand(RedisModuleCtx *ctx, RedisModuleStrin
     long long ver;
     long long when;
     long long now = RedisModule_Milliseconds();
-    long long fields = (argc - 2) / 4;
 
     int nokey;
     int dbid = RedisModule_GetSelectedDb(ctx);
@@ -1272,12 +1325,13 @@ int TairHashTypeHmsetWithOpts_RedisCommand(RedisModuleCtx *ctx, RedisModuleStrin
             RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_VERSION);
             return REDISMODULE_ERR;
         }
-        /* Each entry increments the version of its field, a repeated field once per entry. */
-        if (tair_hash_val != NULL && tair_hash_val->version > LLONG_MAX - fields) {
-            abortWrite(ctx, key, argv[1], tair_hash_obj);
-            RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_VERSION_OVERFLOW);
-            return REDISMODULE_ERR;
-        }
+    }
+
+    /* Each entry increments the version of its field. */
+    if (tair_hash_obj != NULL && versionsWouldOverflow(tair_hash_obj, argv, argc, 2, 4)) {
+        abortWrite(ctx, key, argv[1], tair_hash_obj);
+        RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_VERSION_OVERFLOW);
+        return REDISMODULE_ERR;
     }
 
     if (tair_hash_obj == NULL) {

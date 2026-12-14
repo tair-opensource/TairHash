@@ -2843,6 +2843,27 @@ start_server {tags {"tairhash failed-writes"}} {
         r del ok
     }
 
+    test {A batch write checks each field against the increments it gets} {
+        r del ok
+        # One increment fits, whatever else the write sets.
+        r exhset ok f 1 ABS 9223372036854775806
+        assert_equal OK [r exhmset ok f 2 g 3]
+        assert_equal {2 9223372036854775807} [r exhgetwithver ok f]
+        r exhset ok f 1 ABS 9223372036854775806
+        assert_equal OK [r exhmsetwithopts ok f 2 0 100 g 3 0 100]
+        assert_equal {2 9223372036854775807} [r exhgetwithver ok f]
+        # Named twice, f would get two: the whole write is rejected.
+        r exhset ok f 1 ABS 9223372036854775806
+        set g_before [r exhgetwithver ok g]
+        catch {r exhmset ok g 4 f 2 f 3} err
+        assert_match {*version would overflow*} $err
+        catch {r exhmsetwithopts ok g 4 0 100 f 2 0 100 f 3 0 100} err
+        assert_match {*version would overflow*} $err
+        assert_equal {1 9223372036854775806} [r exhgetwithver ok f]
+        assert_equal $g_before [r exhgetwithver ok g]
+        r del ok
+    }
+
     test {EXHDELWITHVER validates every version before deleting} {
         r del nk
         r exhset nk f v

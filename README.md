@@ -43,7 +43,7 @@
 - The built-in timer will periodically scan the first-level index to find out a key that has expired, and then check the secondary index of these keys to eliminate the expired fields. This is the active expire
 - All keys and fields in the sorting index are pointer references, no memory copy, no memory expansion problem
 
-**Supported server versions**: redis >= 7.0, valkey >= 7.2
+**Supported server versions**: redis >= 7.0
 
 **Advantages**: higher efficiency of expire elimination     
 
@@ -56,7 +56,7 @@
 - Like SORT mode, keys are globally sorted to ensure that keys that need to be expired can be found faster. Unlike SORT mode, SLAB does not sort the fields inside the key, which saves memory overhead. 
 - The SLAB expiration algorithm uses SIMD instructions (when supported by the hardware) to speed up the search for expired fields
 
-**Supported server versions**: redis >= 7.0, valkey >= 7.2  
+**Supported server versions**: redis >= 7.0  
 
 **Advantages**: Efficient elimination, low memory consumption, and fast access bring new ideas to expiration algorithms   
 

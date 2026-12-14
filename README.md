@@ -43,7 +43,7 @@
 - The built-in timer will periodically scan the first-level index to find out a key that has expired, and then check the secondary index of these keys to eliminate the expired fields. This is the active expire
 - The first-level index holds its own copy of each key name, and the second-level index its own copy of the name of each field that has a TTL
 
-**Supported server versions**: redis >= 7.0
+**Supported server versions**: redis >= 7.0, valkey >= 7.2
 
 **Advantages**: higher efficiency of expire elimination     
 
@@ -56,7 +56,7 @@
 - Like SORT mode, keys are globally sorted to ensure that keys that need to be expired can be found faster. Unlike SORT mode, SLAB does not sort the fields inside the key, which saves memory overhead. 
 - The SLAB expiration algorithm uses SIMD instructions (when supported by the hardware) to speed up the search for expired fields
 
-**Supported server versions**: redis >= 7.0  
+**Supported server versions**: redis >= 7.0, valkey >= 7.2  
 
 **Advantages**: Efficient elimination, low memory consumption, and fast access bring new ideas to expiration algorithms   
 
@@ -169,8 +169,8 @@ To run a suite by hand instead: replace `your_path` in the suite with the direct
 run `./runtest --single unit/type/<suite>`.
 
 CI runs every suite against Redis 5.0, 6.2, 7.0, 7.2, 7.4 and 8.10 and Valkey 7.2, 8.1 and
-9.1, on x86-64 and arm64. Redis 7.0 runs every expire mode, and SCAN and SORT mode also under
-AddressSanitizer; Redis 8.10 and Valkey 9.1 run SCAN mode under AddressSanitizer too.
+9.1, on x86-64 and arm64. Redis 7.0 and 8.10 and Valkey 7.2 and 9.1 run every expire mode,
+and Redis 7.0 and 8.10 and Valkey 9.1 run every expire mode under AddressSanitizer too.
 
 ## Client
 

@@ -41,7 +41,7 @@
 - 内置定时器会周期扫描第一级索引，找出一部分已经过期的key，然后分别再检查这些key的二级索引，进行field的淘汰，也就是active expire
 - 第一级索引为每个key保存一份key名的拷贝，第二级索引为每个设置了过期时间的field保存一份field名的拷贝
 
-**支持的版本**: redis >= 7.0  
+**支持的版本**: redis >= 7.0, valkey >= 7.2  
 **优点**：过期淘汰效率比较高      
 **缺点**：更多的内存消耗  
 
@@ -52,7 +52,7 @@
 - 和SORT模式一样，也会依赖key的全局排序索引进行过期key的快速查找。和SORT模式不同的是，SLAB不会对key内部的field进行排序索引，相反他们是无序的，这样可以节省索引内存开销‘
 - SLAB过期算法使用SIMD指令（当硬件支持时）来加速对过期field的查找
 
-**支持的版本**: redis >= 7.0  
+**支持的版本**: redis >= 7.0, valkey >= 7.2  
 
 **优点**：高效淘汰，低内存消耗，快速访问，为过期算法带来新思路  
 
@@ -156,7 +156,7 @@ tests/run.sh --server valkey --server-ref 9.1.3     # 使用Valkey
 
 手动运行：将测试文件中的 `your_path` 替换为 `tairhash_module.so` 所在目录，复制到Redis或Valkey源码的 `tests/unit/type/` 下，运行 `./runtest --single unit/type/<suite>`。
 
-CI在x86-64与arm64上针对Redis 5.0、6.2、7.0、7.2、7.4、8.10以及Valkey 7.2、8.1、9.1运行所有测试；其中Redis 7.0覆盖所有过期模式，SCAN和SORT模式还会在AddressSanitizer下运行；Redis 8.10和Valkey 9.1的SCAN模式也会在AddressSanitizer下运行。
+CI在x86-64与arm64上针对Redis 5.0、6.2、7.0、7.2、7.4、8.10以及Valkey 7.2、8.1、9.1运行所有测试；其中Redis 7.0、8.10和Valkey 7.2、9.1覆盖所有过期模式，Redis 7.0、8.10和Valkey 9.1的所有过期模式还会在AddressSanitizer下运行。
 
 ## 客户端
 

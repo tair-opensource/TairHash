@@ -1209,7 +1209,9 @@ int TairHashTypeHsetNx_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **arg
     tair_hash_val->value = ownString(svalue);
     m_dictAdd(tair_hash_obj->hash, ownString(skey), tair_hash_val);
 
-    RedisModule_ReplicateVerbatim(ctx);
+    /* Through RedisModule_Replicate, as the deletions of expired fields above went: the module API
+     * does not order RedisModule_ReplicateVerbatim with them. */
+    RedisModule_Replicate(ctx, "EXHSETNX", "sss", pkey, skey, svalue);
     RedisModule_ReplyWithLongLong(ctx, 1);
     return REDISMODULE_OK;
 }
@@ -1271,7 +1273,8 @@ int TairHashTypeHmset_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv
         }
     }
 
-    RedisModule_ReplicateVerbatim(ctx);
+    /* As in EXHSETNX. */
+    RedisModule_Replicate(ctx, "EXHMSET", "v", argv + 1, (size_t)(argc - 1));
     RedisModule_ReplyWithSimpleString(ctx, "OK");
     return REDISMODULE_OK;
 }
@@ -1584,7 +1587,8 @@ int TairHashTypeHsetVer_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **ar
 
     tair_hash_val->version = version;
     RedisModule_ReplyWithLongLong(ctx, 1);
-    RedisModule_ReplicateVerbatim(ctx);
+    /* As in EXHSETNX: passive expiry above may have replicated deletions. */
+    RedisModule_Replicate(ctx, "EXHSETVER", "sss", argv[1], argv[2], argv[3]);
     return REDISMODULE_OK;
 }
 

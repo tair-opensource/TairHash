@@ -7,6 +7,25 @@ if {[llength [info commands valkey_deferring_client]]} {
     interp alias {} tairhash_deferring_client {} redis_deferring_client
 }
 
+# With active expiry off, a write of each kind to a key whose field has expired, so that the
+# write first deletes the field. Each key's write is the first to find its field expired.
+proc write_over_expired_fields {client} {
+    $client del nx mset setver
+    foreach key {nx mset setver} {
+        $client exhset $key f old PX 100
+    }
+    $client exhset setver v 1
+    after 300
+    assert_equal 1 [$client exhsetnx nx f new]
+    assert_equal OK [$client exhmset mset f new]
+    assert_equal 1 [$client exhsetver setver v 9]
+}
+
+proc assert_written_over_expired_fields {client} {
+    assert_equal new [$client exhget nx f]
+    assert_equal new [$client exhget mset f]
+    assert_equal 9 [$client exhver setver v]
+}
 
 start_server {tags {"tairhash"} overrides {bind 0.0.0.0}} {
     r module load $testmodule
@@ -3161,6 +3180,13 @@ start_server {tags {"tairhash replay"} overrides {appendonly yes aof-use-rdb-pre
             r del k
         }
 
+        test {The AOF replays a write over expired fields after their deletions} {
+            write_over_expired_fields r
+            r debug loadaof
+            assert_written_over_expired_fields r
+            r del nx mset setver
+        }
+
         start_server {} {
             r module load $testmodule enable_active_expire 0
             set master [srv 0 client]
@@ -3170,6 +3196,17 @@ start_server {tags {"tairhash replay"} overrides {appendonly yes aof-use-rdb-pre
                 [string match {*master_link_status:up*} [$replica info replication]]
             } else {
                 fail "Can't turn the instance into a replica"
+            }
+
+            test {A replica applies a write over expired fields after their deletions} {
+                write_over_expired_fields $master
+                $master wait 1 5000
+                assert_written_over_expired_fields $replica
+                assert_equal [$master debug digest] [$replica debug digest]
+                # The replica's AOF holds what it applied.
+                $replica debug loadaof
+                assert_written_over_expired_fields $replica
+                $master del nx mset setver
             }
 
             test {A replica applies its master's writes to a field its own clock has expired} {

@@ -27,6 +27,40 @@ proc assert_written_over_expired_fields {client} {
     assert_equal 9 [$client exhver setver v]
 }
 
+# Fields whose expire an increment computes from a relative or absolute TTL, or KEEPTTL keeps from
+# an earlier write, each 100 seconds away, and one whose TTL EXHPERSIST removed.
+proc write_kept_expires {client key} {
+    $client del $key
+    $client exhincrby $key n 1 PX 100000
+    $client exhincrbyfloat $key f 1.5 PX 100000
+    $client exhincrby $key a 1 PXAT [expr {[clock milliseconds] + 100000}]
+    $client exhincrby $key kn 1 PX 100000
+    $client exhincrby $key kn 1 KEEPTTL
+    $client exhincrbyfloat $key kf 1.5 PX 100000
+    $client exhincrbyfloat $key kf 1.5 KEEPTTL
+    $client exhset $key s v PX 100000
+    $client exhset $key s v2 KEEPTTL
+    $client exhset $key p v PX 100000
+    assert_equal 1 [$client exhpersist $key p]
+}
+
+proc assert_kept_expires {client key} {
+    set wrong {}
+    foreach field {n f a kn kf s} {
+        set ttl [$client exhpttl $key $field]
+        if {$ttl <= 90000 || $ttl > 100000} {
+            lappend wrong "$field $ttl"
+        }
+    }
+    set ttl [$client exhpttl $key p]
+    if {$ttl != -1} {
+        lappend wrong "p $ttl"
+    }
+    if {[llength $wrong]} {
+        fail "fields whose TTL in ms is not the one they were left with: [join $wrong {, }]"
+    }
+}
+
 start_server {tags {"tairhash"} overrides {bind 0.0.0.0}} {
     r module load $testmodule
 
@@ -2298,6 +2332,13 @@ start_server {tags {"tairhash"} overrides {bind 0.0.0.0}} {
                 assert_equal 0 $exist_num
             }
 
+            test {A replica gets the expire a field has after an increment, KEEPTTL or EXHPERSIST} {
+                write_kept_expires $master tairhashkey
+                assert_equal 1 [$master WAIT 1 5000]
+                assert_kept_expires $slave tairhashkey
+                $master del tairhashkey
+            }
+
             # test {SwapDB with active expire in replica} {
             #     $master flushall
             #     $master select 10
@@ -2596,8 +2637,19 @@ start_server {tags {"tairhash passive-expire"}} {
         return $body[binary format w $crc]
     }
 
-    start_server {} {
+    start_server {overrides {appendonly yes aof-use-rdb-preamble no}} {
         r module load $testmodule
+
+        test {EXHPERSIST replays versions that EXHSET ABS cannot set} {
+            foreach {stored version} {0000000000000000 0 8000000000000000 -9223372036854775808} {
+                r restore rk 0 [tairhash_payload $stored 7fffffffffffffff]
+                assert_equal 1 [r exhpersist rk f]
+                r debug loadaof
+                assert_equal [list v $version] [r exhgetwithver rk f]
+                assert_equal -1 [r exhpttl rk f]
+                r del rk
+            }
+        }
 
         test {A stored expire of -1 does not stand for a hash without expiring fields} {
             r del plain rk probe
@@ -2992,6 +3044,7 @@ start_server {tags {"tairhash lazyfree"} overrides {appendonly yes}} {
             r multi
             r exhmsetwithopts lk {*}$args
             r exhset lk extra v EX 100
+            r exhpersist lk extra
             r exhincrby lk count 1
             r exhincrbyfloat lk ratio 1.5
             r unlink lk
@@ -3152,6 +3205,32 @@ start_server {tags {"tairhash client-pause"} overrides {appendonly yes}} {
 
 start_server {tags {"tairhash replay"} overrides {appendonly yes aof-use-rdb-preamble no}} {
     r module load $testmodule enable_active_expire 0
+
+    test {The AOF holds the expire a field has after an increment, KEEPTTL or EXHPERSIST} {
+        write_kept_expires r tairhashkey
+        r debug loadaof
+        assert_kept_expires r tairhashkey
+        r del tairhashkey
+    }
+
+    test {EXHPERSIST preserves the value and version on AOF replay past the original expiry} {
+        r del k probe
+        set value "left\x00right"
+        r exhset k p $value ABS 42 PX 1000
+        assert_equal 1 [r exhpersist k p]
+
+        # A later field with the same TTL expires after p's original deadline.
+        r exhset probe f v PX 1000
+        wait_for_condition 200 20 {
+            [r exhlen probe noexp] == 0
+        } else {
+            fail "the original TTL did not pass"
+        }
+        r debug loadaof
+        assert_equal [list $value 42] [r exhgetwithver k p]
+        assert_equal -1 [r exhpttl k p]
+        r del k probe
+    }
 
     # A server tells a module that it is loading since Redis 5.0.6, and that a command comes from
     # its master since 5.0.4.

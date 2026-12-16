@@ -56,25 +56,22 @@ m_zskiplist *dbExpireIndex(int dbid) {
 RedisModuleTimerID g_expire_timer_id;
 ExpireAlgorithm g_expire_algorithm;
 
+#if defined(SORT_MODE) || defined(SLAB_MODE)
+unsigned long long expiringKeyCount(void) {
+    unsigned long long keys = 0;
+    for (int i = 0; i < g_expire_algorithm.db_num; i++) {
+        if (g_expire_index[i]) {
+            keys += g_expire_index[i]->length;
+        }
+    }
+    return keys;
+}
+#endif
+
 void _moduleAssert(const char *estr, const char *file, int line) {
     fprintf(stderr, "=== ASSERTION FAILED ===");
     fprintf(stderr, "==> %s:%d '%s' is not true", file, line, estr);
     *((char *)-1) = 'x';
-}
-
-struct TairHashVal *createTairHashVal(void) {
-    struct TairHashVal *o;
-    o = RedisModule_Calloc(1, sizeof(*o));
-    return o;
-}
-
-void tairHashValRelease(struct TairHashVal *o) {
-    if (o) {
-        if (o->value) {
-            RedisModule_FreeString(NULL, o->value);
-        }
-        RedisModule_Free(o);
-    }
 }
 
 /* A copy of str for a TairHash to keep. Client arguments are copied rather than retained: in a
@@ -98,7 +95,7 @@ int isExpire(long long when) {
 }
 
 int delEmptyTairHashIfNeeded(RedisModuleCtx *ctx, RedisModuleKey *key, RedisModuleString *raw_key, tairHashObj *obj) {
-    if (!obj || (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_SLAVE) || (dictSize(obj->hash) != 0)) {
+    if (!obj || (RedisModule_GetContextFlags(ctx) & REDISMODULE_CTX_FLAGS_SLAVE) || (ftSize(&obj->hash) != 0)) {
         return 0;
     }
     /* raw_key is still used after the key is deleted, so it must not be owned by obj. */
@@ -156,76 +153,38 @@ void notifyFieldSpaceEvent(char *event, RedisModuleString *key, RedisModuleStrin
     RedisModule_FreeString(NULL, message);
 }
 
-void tairhashScanCallback(void *privdata, const m_dictEntry *de) {
-    list *keys = (list *)privdata;
-    RedisModuleString *key, *val = NULL;
-
-    RedisModuleString *skey = dictGetKey(de);
-    TairHashVal *sval = dictGetVal(de);
-    key = skey;
-    if (sval) {
-        val = sval->value;
-    }
-    m_listAddNodeTail(keys, key);
-    if (val) {
-        m_listAddNodeTail(keys, val);
-    }
+static void tairhashScanCallback(void *privdata, TairHashField *f) {
+    m_listAddNodeTail((list *)privdata, f);
 }
 
-uint64_t dictModuleStrHash(const void *key) {
+/* How many times a write names each field. Its keys are the command's own arguments, which it
+ * neither copies nor frees, and each value is a count. */
+static uint64_t fieldCountHash(const void *key) {
     size_t len;
     const char *buf = RedisModule_StringPtrLen(key, &len);
     return m_dictGenHashFunction(buf, (int)len);
 }
 
-int dictModuleStrKeyCompare(void *privdata, const void *key1,
-                            const void *key2) {
-    size_t l1, l2;
+static int fieldCountKeyCompare(void *privdata, const void *key1, const void *key2) {
     DICT_NOTUSED(privdata);
-
+    size_t l1, l2;
     const char *buf1 = RedisModule_StringPtrLen(key1, &l1);
     const char *buf2 = RedisModule_StringPtrLen(key2, &l2);
-    if (l1 != l2) return 0;
-    return memcmp(buf1, buf2, l1) == 0;
+    return l1 == l2 && memcmp(buf1, buf2, l1) == 0;
 }
 
-void dictModuleKeyDestructor(void *privdata, void *val) {
-    DICT_NOTUSED(privdata);
-    if (val) {
-        RedisModule_FreeString(NULL, val);
-    }
-}
-
-void dictModuleValueDestructor(void *privdata, void *val) {
-    DICT_NOTUSED(privdata);
-    if (val) {
-        TairHashVal *v = (TairHashVal *)val;
-        tairHashValRelease(v);
-    }
-}
-
-m_dictType tairhashDictType = {
-    dictModuleStrHash,        /* hash function */
-    NULL,                     /* key dup */
-    NULL,                     /* val dup */
-    dictModuleStrKeyCompare,  /* key compare */
-    dictModuleKeyDestructor,  /* key destructor */
-    dictModuleValueDestructor /* val destructor */
-};
-
-/* How many times a write names each field. Its keys are the command's own arguments, which it
- * neither copies nor frees, and each value is a count. */
 static m_dictType fieldCountDictType = {
-    dictModuleStrHash,       /* hash function */
-    NULL,                    /* key dup */
-    NULL,                    /* val dup */
-    dictModuleStrKeyCompare, /* key compare */
-    NULL,                    /* key destructor */
-    NULL                     /* val destructor */
+    fieldCountHash,       /* hash function */
+    NULL,                 /* key dup */
+    NULL,                 /* val dup */
+    fieldCountKeyCompare, /* key compare */
+    NULL,                 /* key destructor */
+    NULL                  /* val destructor */
 };
 
 static void tairHashTypeReleaseObject(struct tairHashObj *o) {
-    m_dictRelease(o->hash);
+    expiringKeyReleased(o);
+    ftClear(&o->hash);
     if (o->expire_index) {
 #ifdef SLAB_MODE
         slab_free(o->expire_index);
@@ -243,13 +202,60 @@ static void tairHashTypeReleaseObject(struct tairHashObj *o) {
  * every emptied TairHash to a background thread. Count the object itself so small values
  * are freed synchronously. */
 static size_t tairHashFreeEffort(const struct tairHashObj *o) {
-    return 1 + dictSize(o->hash) + TAIRHASH_EXPIRE_INDEX_LEN(o);
+    return 1 + ftSize(&o->hash) + TAIRHASH_EXPIRE_INDEX_LEN(o);
 }
 
 static struct tairHashObj *createTairHashTypeObject() {
     tairHashObj *o = RedisModule_Calloc(1, sizeof(*o));
-    o->hash = m_dictCreate(&tairhashDictType, NULL);
+    ftInit(&o->hash);
     return o;
+}
+
+/* ========================== Field access =============================*/
+
+static TairHashField *fieldLookup(tairHashObj *o, RedisModuleString *name) {
+    size_t len;
+    const char *ptr = RedisModule_StringPtrLen(name, &len);
+    return ftFind(&o->hash, ptr, len);
+}
+
+/* Adds a field with this name and value; version and expire start at 0. */
+static TairHashField *fieldInsert(tairHashObj *o, RedisModuleString *name, RedisModuleString *value) {
+    size_t name_len, value_len;
+    const char *name_ptr = RedisModule_StringPtrLen(name, &name_len);
+    const char *value_ptr = RedisModule_StringPtrLen(value, &value_len);
+    TairHashField *f = fieldCreate(name_ptr, name_len, value_ptr, value_len);
+    ftAdd(&o->hash, f);
+    return f;
+}
+
+/* Returns the field, which may have moved: use the returned pointer. */
+static TairHashField *fieldSetValue(tairHashObj *o, TairHashField *f, RedisModuleString *value) {
+    size_t len;
+    const char *ptr = RedisModule_StringPtrLen(value, &len);
+    return ftSetValue(&o->hash, f, ptr, len);
+}
+
+static int fieldDelete(tairHashObj *o, RedisModuleString *name) {
+    size_t len;
+    const char *ptr = RedisModule_StringPtrLen(name, &len);
+    return ftDelete(&o->hash, ptr, len);
+}
+
+static RedisModuleString *fieldNameString(RedisModuleCtx *ctx, const TairHashField *f) {
+    return RedisModule_CreateString(ctx, fieldName(f), f->name_len);
+}
+
+static RedisModuleString *fieldValueString(RedisModuleCtx *ctx, const TairHashField *f) {
+    return RedisModule_CreateString(ctx, fieldValue(f), f->value_len);
+}
+
+static int replyWithFieldName(RedisModuleCtx *ctx, const TairHashField *f) {
+    return RedisModule_ReplyWithStringBuffer(ctx, fieldName(f), f->name_len);
+}
+
+static int replyWithFieldValue(RedisModuleCtx *ctx, const TairHashField *f) {
+    return RedisModule_ReplyWithStringBuffer(ctx, fieldValue(f), f->value_len);
 }
 
 void tairHashEnsureExpireIndex(tairHashObj *o) {
@@ -261,6 +267,228 @@ void tairHashEnsureExpireIndex(tairHashObj *o) {
 #else
     o->expire_index = m_zslCreate();
 #endif
+}
+
+/* How a field's state is written as a command TairHash 1.x also accepts (the compat format).
+ * EXHSET ... ABS <version> [PXAT <expire>] sets value, version and TTL exactly, but
+ * cannot set version 0. Only a field that TairHash 1.x created with EXHSETNX and nothing
+ * has written since has version 0 (every other write sets or increments the version), so
+ * it has no TTL either. It is written as EXHSETNX, which 1.x applies at version 0 and so
+ * does this version when the command comes from the replication stream or the AOF. */
+typedef enum {
+    FIELD_STATE_EXHSETNX,
+    FIELD_STATE_EXHSET,
+    FIELD_STATE_EXHSET_PXAT,
+} FieldStateCommand;
+
+static FieldStateCommand fieldStateCommand(long long version, long long expire) {
+    if (version == 0) {
+        return FIELD_STATE_EXHSETNX;
+    }
+    return expire ? FIELD_STATE_EXHSET_PXAT : FIELD_STATE_EXHSET;
+}
+
+/* The resulting state of one field a command wrote. */
+typedef struct {
+    RedisModuleString *field;
+    RedisModuleString *value;
+    long long version;
+    long long expire;
+} FieldState;
+
+/* How write commands and AOF rewrite propagate field state (replication_format). */
+typedef enum {
+    REPLICATION_FORMAT_STATE,  /* one EXHMSETREPL per write */
+    REPLICATION_FORMAT_COMPAT, /* one EXHSET or EXHSETNX per field, which TairHash 1.x also accepts */
+} ReplicationFormat;
+
+static int g_replication_format = REPLICATION_FORMAT_STATE;
+
+/* EXHMSETREPL <key> <layout> <field> <value> <version> <expire> [...]: the layout names
+ * the per-field arguments, so a replica rejects a layout it does not know instead of
+ * misreading it. Layout 1 is field, value, version, expire. */
+#define FIELD_STATE_LAYOUT 1
+#define FIELD_STATE_ARGS 4
+
+/* Fields per propagated EXHMSETREPL. A write is one command, split only so that a huge one
+ * stays within what a replica accepts (Redis 6.2 and older reject commands of more than
+ * 1048576 arguments); the parts of one write still propagate together, in one MULTI/EXEC. */
+#define FIELD_STATE_FIELDS_PER_CMD 8192
+
+/* EXHMETAREPL <key> <layout> <field> <version> <expire> [...]: the version and expire of
+ * fields whose value a write left alone (the EXHEXPIRE family, EXHPERSIST, EXHSETVER), so
+ * that a TTL refresh does not carry the value. Layout 1 is field, version, expire. */
+#define FIELD_META_LAYOUT 1
+#define FIELD_META_ARGS 3
+
+/* Shared "1" (the layout) and "0" (the expire of a field without a TTL); created at load time. */
+static RedisModuleString *g_layout_str = NULL;
+static RedisModuleString *g_zero_str = NULL;
+
+/* Set at load time when the server reports the REPLICATED and LOADING context flags
+ * (RedisModule_GetContextFlagsAll, Redis 6.0.9+). */
+static int g_can_identify_restoring = 0;
+
+/* Whether the command comes from the replication stream or AOF loading, which carry state
+ * the master already decided, on a server that can tell. */
+static int isRestoringState(RedisModuleCtx *ctx) {
+    if (!g_can_identify_restoring) {
+        return 0;
+    }
+    int flags = RedisModule_GetContextFlags(ctx);
+    return (flags & (REDISMODULE_CTX_FLAGS_REPLICATED | REDISMODULE_CTX_FLAGS_LOADING)) != 0;
+}
+
+/* Whether the caller may restore exact state (EXHMSETREPL): a regular client must not be
+ * able to forge it. A server that cannot report the restoring contexts cannot tell callers
+ * apart, so restoring stays allowed there. */
+static int mayRestoreState(RedisModuleCtx *ctx) {
+    return !g_can_identify_restoring || isRestoringState(ctx);
+}
+
+/* Collects the resulting state of the fields one command writes and propagates it.
+ * Propagating state rather than the request makes replicas and the AOF converge
+ * regardless of their clock (relative TTLs) and their own state (KEEPTTL, GT/VER checks,
+ * version increments). In the state format a write is one EXHMSETREPL, which costs the
+ * replica one command lookup and argv per write instead of one per field. */
+typedef struct {
+    RedisModuleCtx *ctx;
+    RedisModuleString *key;
+    FieldState *fields;
+    int len;
+    int cap;
+} FieldStateBatch;
+
+static void fieldStateBatchInit(FieldStateBatch *b, RedisModuleCtx *ctx, RedisModuleString *key, int fields_hint) {
+    b->ctx = ctx;
+    b->key = key;
+    b->len = 0;
+    b->cap = fields_hint > 0 ? fields_hint : 1;
+    b->fields = RedisModule_Alloc(sizeof(FieldState) * b->cap);
+}
+
+/* Snapshots the state of field f. `name` and `value` are the field's name and value as
+ * strings the caller already has (usually client arguments), so propagating copies
+ * nothing. The batch holds its own references, so a later write to the same field
+ * within the command (repeated fields) cannot invalidate it. */
+static void fieldStateBatchAdd(FieldStateBatch *b, RedisModuleString *name, RedisModuleString *value, const TairHashField *f) {
+    if (b->len == b->cap) {
+        b->cap *= 2;
+        b->fields = RedisModule_Realloc(b->fields, sizeof(FieldState) * b->cap);
+    }
+    FieldState *st = &b->fields[b->len++];
+    /* Retained, not copied: the batch is propagated and released before the command returns. */
+    RedisModule_RetainString(NULL, name);
+    RedisModule_RetainString(NULL, value);
+    st->field = name;
+    st->value = value;
+    st->version = f->version;
+    st->expire = f->expire;
+}
+
+static void replicateOneFieldState(RedisModuleCtx *ctx, RedisModuleString *key, const FieldState *st) {
+    switch (fieldStateCommand(st->version, st->expire)) {
+    case FIELD_STATE_EXHSETNX:
+        RedisModule_Replicate(ctx, "EXHSETNX", "sss", key, st->field, st->value);
+        break;
+    case FIELD_STATE_EXHSET:
+        RedisModule_Replicate(ctx, "EXHSET", "ssscl", key, st->field, st->value, "ABS", st->version);
+        break;
+    case FIELD_STATE_EXHSET_PXAT:
+        RedisModule_Replicate(ctx, "EXHSET", "sssclcl", key, st->field, st->value, "ABS", st->version, "PXAT", st->expire);
+        break;
+    }
+}
+
+static void replicateFieldStates(RedisModuleCtx *ctx, RedisModuleString *key, const FieldState *fields, int n) {
+    while (n > FIELD_STATE_FIELDS_PER_CMD) {
+        replicateFieldStates(ctx, key, fields, FIELD_STATE_FIELDS_PER_CMD);
+        fields += FIELD_STATE_FIELDS_PER_CMD;
+        n -= FIELD_STATE_FIELDS_PER_CMD;
+    }
+    int argc = 2 + FIELD_STATE_ARGS * n;
+    RedisModuleString **argv = RedisModule_Alloc(sizeof(*argv) * argc);
+    argv[0] = key;
+    argv[1] = g_layout_str;
+    for (int i = 0; i < n; i++) {
+        RedisModuleString **a = argv + 2 + FIELD_STATE_ARGS * i;
+        a[0] = fields[i].field;
+        a[1] = fields[i].value;
+        a[2] = RedisModule_CreateStringFromLongLong(NULL, fields[i].version);
+        a[3] = fields[i].expire ? RedisModule_CreateStringFromLongLong(NULL, fields[i].expire) : g_zero_str;
+    }
+    RedisModule_Replicate(ctx, "EXHMSETREPL", "v", argv, (size_t)argc);
+    for (int i = 0; i < n; i++) {
+        RedisModuleString **a = argv + 2 + FIELD_STATE_ARGS * i;
+        RedisModule_FreeString(NULL, a[2]);
+        if (a[3] != g_zero_str) {
+            RedisModule_FreeString(NULL, a[3]);
+        }
+    }
+    RedisModule_Free(argv);
+}
+
+/* Propagates the collected state, if any, and releases the batch (the key belongs to
+ * the caller). */
+static void fieldStateBatchFlush(FieldStateBatch *b) {
+    if (b->len > 0) {
+        if (g_replication_format == REPLICATION_FORMAT_STATE) {
+            replicateFieldStates(b->ctx, b->key, b->fields, b->len);
+        } else {
+            for (int i = 0; i < b->len; i++) {
+                replicateOneFieldState(b->ctx, b->key, &b->fields[i]);
+            }
+        }
+    }
+    for (int i = 0; i < b->len; i++) {
+        RedisModule_FreeString(NULL, b->fields[i].field);
+        RedisModule_FreeString(NULL, b->fields[i].value);
+    }
+    RedisModule_Free(b->fields);
+    b->fields = NULL;
+}
+
+static void replicateFieldState(RedisModuleCtx *ctx, RedisModuleString *key, RedisModuleString *name, RedisModuleString *value,
+                                const TairHashField *f) {
+    FieldStateBatch batch;
+    fieldStateBatchInit(&batch, ctx, key, 1);
+    fieldStateBatchAdd(&batch, name, value, f);
+    fieldStateBatchFlush(&batch);
+}
+
+/* Propagates the version and expire of field f after a write that left its value alone. The
+ * compat format has no command for that and sends the value as well. */
+static void replicateFieldMeta(RedisModuleCtx *ctx, RedisModuleString *key, RedisModuleString *name, const TairHashField *f) {
+    if (g_replication_format != REPLICATION_FORMAT_STATE) {
+        replicateFieldState(ctx, key, name, fieldValueString(ctx, f), f);
+        return;
+    }
+    RedisModule_Replicate(ctx, "EXHMETAREPL", "slsll", key, (long long)FIELD_META_LAYOUT, name, f->version, f->expire);
+}
+
+/* Sets the expire of field f (0 for none) and keeps the expire indexes in step, leaving them
+ * alone when the expire does not change. */
+static void setFieldExpire(RedisModuleCtx *ctx, int dbid, RedisModuleString *key, tairHashObj *o, RedisModuleString *name, TairHashField *f,
+                           long long expire) {
+    if (f->expire == expire) {
+        return;
+    }
+    if (f->expire == 0) {
+        g_expire_algorithm.insert(ctx, dbid, key, o, name, expire);
+    } else if (expire == 0) {
+        g_expire_algorithm.delete(ctx, dbid, key, o, name, f->expire);
+    } else {
+        g_expire_algorithm.update(ctx, dbid, key, o, name, f->expire, expire);
+    }
+    ftSetExpire(&o->hash, f, expire);
+}
+
+/* A state command from the replication stream or the AOF that is rejected drops the write it
+ * carries, and nobody reads the error reply there, so the rejection is logged too. */
+static int rejectStateCommand(RedisModuleCtx *ctx, const char *command, const char *err) {
+    RedisModule_Log(ctx, "warning", "%s rejected, the write it carries is lost: %s", command, err);
+    RedisModule_ReplyWithError(ctx, err);
+    return REDISMODULE_ERR;
 }
 
 /* What field expiry may do for the command or the timer that runs in ctx. */
@@ -357,12 +585,12 @@ restart:
  * fieldExpiry). A caller that passes is_timer takes out of the expire index what it gets 1 for,
  * so for it 1 means deleted and nothing else. */
 int fieldExpireIfNeeded(RedisModuleCtx *ctx, int dbid, RedisModuleString *key, tairHashObj *o, RedisModuleString *field, int is_timer) {
-    TairHashVal *tair_hash_val = m_dictFetchValue(o->hash, field);
-    if (tair_hash_val == NULL) {
+    TairHashField *f = fieldLookup(o, field);
+    if (f == NULL) {
         return 0;
     }
 
-    long long when = tair_hash_val->expire;
+    long long when = f->expire;
     if (when == 0) {
         return 0;
     }
@@ -586,6 +814,8 @@ static int keySpaceNotification(RedisModuleCtx *ctx, int type, const char *event
 
 void infoFunc(RedisModuleInfoCtx *ctx, int for_crash_report) {
     RedisModule_InfoAddSection(ctx, "Statistics");
+    RedisModule_InfoAddFieldCString(ctx, "active_expire_mode", TAIRHASH_EXPIRE_MODE_NAME);
+    RedisModule_InfoAddFieldULongLong(ctx, "expiring_keys", expiringKeyCount());
     RedisModule_InfoAddFieldLongLong(ctx, "active_expire_enable", g_expire_algorithm.enable_active_expire);
     RedisModule_InfoAddFieldLongLong(ctx, "active_expire_period", g_expire_algorithm.active_expire_period);
     RedisModule_InfoAddFieldLongLong(ctx, "active_expire_keys_per_loop", g_expire_algorithm.keys_per_active_loop);
@@ -629,6 +859,25 @@ void startExpireTimer(RedisModuleCtx *ctx, void *data) {
     g_expire_timer_id = RedisModule_CreateTimer(ctx, g_expire_algorithm.active_expire_period, activeExpireTimerHandler, data);
 }
 
+/* Whether every field name among argv[first..argc), taken `step` arguments at a time and each
+ * followed by its value when `with_value` is set, fits in a field; replies an error if not. */
+static int fieldArgsFit(RedisModuleCtx *ctx, RedisModuleString **argv, int first, int argc, int step, int with_value) {
+    size_t len;
+    for (int i = first; i < argc; i += step) {
+        RedisModule_StringPtrLen(argv[i], &len);
+        int fits = len <= FT_NAME_MAX_LEN;
+        if (fits && with_value) {
+            RedisModule_StringPtrLen(argv[i + 1], &len);
+            fits = len <= FT_VALUE_MAX_LEN;
+        }
+        if (!fits) {
+            RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_FIELD_TOO_LONG);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* Converts a TTL argument t, in seconds when `seconds` is set, to a unix time in milliseconds
  * counted from `base` (0 for an absolute time). Fails if the result does not fit. */
 static int expireToAbsoluteMs(long long t, int seconds, long long base, long long *ms) {
@@ -661,8 +910,8 @@ static int versionsWouldOverflow(tairHashObj *o, RedisModuleString **argv, int a
     long long entries = (argc - first) / step;
     int near_max = 0;
     for (int i = first; i < argc; i += step) {
-        TairHashVal *val = (TairHashVal *)m_dictFetchValue(o->hash, argv[i]);
-        if (val != NULL && val->version > LLONG_MAX - entries) {
+        TairHashField *f = fieldLookup(o, argv[i]);
+        if (f != NULL && f->version > LLONG_MAX - entries) {
             near_max = 1;
             break;
         }
@@ -686,9 +935,9 @@ static int versionsWouldOverflow(tairHashObj *o, RedisModuleString **argv, int a
     m_dictIterator *di = m_dictGetIterator(counts);
     m_dictEntry *de;
     while ((de = m_dictNext(di)) != NULL) {
-        TairHashVal *val = (TairHashVal *)m_dictFetchValue(o->hash, dictGetKey(de));
+        TairHashField *f = fieldLookup(o, dictGetKey(de));
         long long increments = (long long)dictGetUnsignedIntegerVal(de);
-        if (val != NULL && val->version > LLONG_MAX - increments) {
+        if (f != NULL && f->version > LLONG_MAX - increments) {
             overflow = 1;
             break;
         }
@@ -703,6 +952,31 @@ static int readExpireIfNeeded(RedisModuleCtx *ctx, int *expired, int dbid, Redis
     int ret = fieldExpireIfNeeded(ctx, dbid, key, o, field, 0);
     *expired |= ret;
     return ret;
+}
+
+/* Starts iterating a hash for a full read. Scan mode expires fields during the read, which
+ * must not rehash under the iterator; the other modes only filter them out and need not
+ * write to the table at all. */
+static void fullReadIterInit(fieldTableIterator *it, tairHashObj *o) {
+#if defined(SORT_MODE) || defined(SLAB_MODE)
+    ftIterInitReadOnly(it, &o->hash);
+#else
+    ftIterInit(it, &o->hash);
+#endif
+}
+
+/* Whether a full read (EXHKEYS, EXHVALS, EXHGETALL) found at time `now` leaves out field f
+ * because it expired. Scan mode then expires it, which needs its name as a string; the other
+ * modes leave that to their expire index. */
+static int fullReadSkips(RedisModuleCtx *ctx, int *expired, int dbid, RedisModuleString *keyname, tairHashObj *o, TairHashField *f, long long now) {
+    if (f->expire == 0 || f->expire > now) {
+        return 0;
+    }
+#if defined(SORT_MODE) || defined(SLAB_MODE)
+    return now > f->expire;
+#else
+    return readExpireIfNeeded(ctx, expired, dbid, keyname, o, fieldNameString(ctx, f));
+#endif
 }
 
 /* Read commands open their key read-only, so that a read leaves WATCH and client-side caching
@@ -733,13 +1007,6 @@ static int mstrcasecmp(const RedisModuleString *rs1, const char *s2) {
         return -1;
     }
     return strncasecmp(s1, s2, n1);
-}
-
-static int mstrmatchlen(RedisModuleString *pattern, RedisModuleString *str, int nocase) {
-    size_t plen, slen;
-    const char *pattern_p = RedisModule_StringPtrLen(pattern, &plen);
-    const char *str_p = RedisModule_StringPtrLen(str, &slen);
-    return m_stringmatchlen(pattern_p, plen, str_p, slen, nocase);
 }
 
 int tairHashExpireGenericFunc(RedisModuleCtx *ctx, RedisModuleString **argv, int argc, long long basetime, int unit) {
@@ -829,15 +1096,12 @@ int tairHashExpireGenericFunc(RedisModuleCtx *ctx, RedisModuleString **argv, int
         field_expired = 1;
     }
 
-    TairHashVal *tair_hash_val = NULL;
-    m_dictEntry *de = m_dictFind(tair_hash_obj->hash, skey);
-    if (field_expired || de == NULL) {
+    TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, skey);
+    if (field_expired || tair_hash_val == NULL) {
         nokey = 1;
         RedisModule_ReplyWithLongLong(ctx, 0);
     } else {
         nokey = 0;
-        skey = dictGetKey(de);
-        tair_hash_val = dictGetVal(de);
         if (ex_flags & TAIR_HASH_SET_WITH_VER) {
             if (version != 0 && version != tair_hash_val->version) {
                 RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_VERSION);
@@ -861,7 +1125,7 @@ int tairHashExpireGenericFunc(RedisModuleCtx *ctx, RedisModuleString **argv, int
             } else {
                 g_expire_algorithm.update(ctx, dbid, argv[1], tair_hash_obj, skey, tair_hash_val->expire, milliseconds);
             }
-            tair_hash_val->expire = milliseconds;
+            ftSetExpire(&tair_hash_obj->hash, tair_hash_val, milliseconds);
         }
 
         RedisModule_ReplyWithLongLong(ctx, 1);
@@ -872,18 +1136,10 @@ int tairHashExpireGenericFunc(RedisModuleCtx *ctx, RedisModuleString **argv, int
             tair_hash_val->version += 1;
         }
 
-        size_t vlen = 0, VSIZE_MAX = 5;
-        RedisModuleString **v = RedisModule_Alloc(sizeof(RedisModuleString *) * VSIZE_MAX);
-        v[vlen++] = RedisModule_CreateStringFromString(ctx, argv[1]);
-        v[vlen++] = RedisModule_CreateStringFromString(ctx, argv[2]);
-        v[vlen++] = RedisModule_CreateStringFromLongLong(ctx, tair_hash_val->expire);
-        if (version_p) {
-            v[vlen++] = RedisModule_CreateString(ctx, "ABS", 3);
-            v[vlen++] = RedisModule_CreateStringFromLongLong(ctx, tair_hash_val->version);
-        }
-
-        RedisModule_Replicate(ctx, "EXHPEXPIREAT", "v", v, vlen);
-        RedisModule_Free(v);
+        /* The resulting expire and version, not EXHPEXPIREAT: a node that judges the field by its
+         * own clock (TairHash 1.x, or a server that does not say where a command comes from) would
+         * drop the write once the field's previous TTL had passed. */
+        replicateFieldMeta(ctx, argv[1], argv[2], tair_hash_val);
     }
 
     delEmptyTairHashIfNeeded(ctx, key, pkey, tair_hash_obj);
@@ -927,7 +1183,7 @@ int tairHashTTLGenericFunc(RedisModuleCtx *ctx, RedisModuleString **argv, int ar
         field_expired = 1;
     }
 
-    TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, skey);
+    TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, skey);
     if (field_expired || tair_hash_val == NULL) {
         RedisModule_ReplyWithLongLong(ctx, -3);
     } else {
@@ -963,6 +1219,23 @@ int mstring2ld(RedisModuleString *val, long double *r_val) {
     return REDISMODULE_OK;
 }
 
+/* Opens <keyname> for writing after passive expiry has run on it. In scan mode passive
+ * expiry concerns only this key and needs a key open of its own, so it runs (and the key
+ * is opened again) only when the hash has expiring fields, which the open key tells for
+ * free; the other modes expire db-wide and always run it first. */
+static RedisModuleKey *openKeyAfterPassiveExpire(RedisModuleCtx *ctx, int dbid, RedisModuleString *keyname) {
+#if !defined(SORT_MODE) && !defined(SLAB_MODE)
+    RedisModuleKey *key = RedisModule_OpenKey(ctx, keyname, REDISMODULE_READ | REDISMODULE_WRITE);
+    if (RedisModule_KeyType(key) != REDISMODULE_KEYTYPE_MODULE || RedisModule_ModuleTypeGetType(key) != TairHashType ||
+        TAIRHASH_EXPIRE_INDEX_LEN((tairHashObj *)RedisModule_ModuleTypeGetValue(key)) == 0) {
+        return key;
+    }
+    RedisModule_CloseKey(key);
+#endif
+    g_expire_algorithm.passiveExpire(ctx, dbid, keyname);
+    return RedisModule_OpenKey(ctx, keyname, REDISMODULE_READ | REDISMODULE_WRITE);
+}
+
 /* ========================= "tairhash" type commands ======================= */
 
 /* EXHSET <key> <field> <value> [EX time] [EXAT time] [PX time] [PXAT time] [NX|XX] [VER version | ABS version] [KEEPTTL] */
@@ -972,15 +1245,16 @@ int TairHashTypeHset_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv,
     if (argc < 4) {
         return RedisModule_WrongArity(ctx);
     }
+    if (!fieldArgsFit(ctx, argv, 2, 3, 2, 1)) {
+        return REDISMODULE_ERR;
+    }
 
     long long milliseconds = 0, expire = 0, version = 0;
     RedisModuleString *expire_p = NULL, *version_p = NULL;
     int ex_flags = TAIR_HASH_SET_NO_FLAGS;
     int nokey = 0;
 
-    g_expire_algorithm.passiveExpire(ctx, RedisModule_GetSelectedDb(ctx), argv[1]);
-
-    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE);
+    RedisModuleKey *key = openKeyAfterPassiveExpire(ctx, RedisModule_GetSelectedDb(ctx), argv[1]);
     int type = RedisModule_KeyType(key);
     if (REDISMODULE_KEYTYPE_EMPTY != type && RedisModule_ModuleTypeGetType(key) != TairHashType) {
         RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
@@ -1076,7 +1350,7 @@ int TairHashTypeHset_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv,
 
     int dbid = RedisModule_GetSelectedDb(ctx);
     fieldExpireIfNeeded(ctx, dbid, pkey, tair_hash_obj, skey, 0);
-    TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, skey);
+    TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, skey);
     if (tair_hash_val == NULL) {
         if (ex_flags & TAIR_HASH_SET_XX) {
             abortWrite(ctx, key, pkey, tair_hash_obj);
@@ -1084,10 +1358,7 @@ int TairHashTypeHset_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv,
             return REDISMODULE_ERR;
         }
         nokey = 1;
-        tair_hash_val = createTairHashVal();
-        tair_hash_val->version = 0;
-        tair_hash_val->expire = 0;
-        tair_hash_val->value = NULL;
+        tair_hash_val = fieldInsert(tair_hash_obj, skey, argv[3]);
     } else {
         nokey = 0;
         if (ex_flags & TAIR_HASH_SET_NX) {
@@ -1111,6 +1382,7 @@ int TairHashTypeHset_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv,
             RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_VERSION_OVERFLOW);
             return REDISMODULE_ERR;
         }
+        tair_hash_val = fieldSetValue(tair_hash_obj, tair_hash_val, argv[3]);
     }
 
     if (ex_flags & (TAIR_HASH_SET_WITH_ABS_VER | TAIR_HASH_SET_WITH_GT_VER)) {
@@ -1125,7 +1397,7 @@ int TairHashTypeHset_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv,
 
     if (milliseconds == 0 && !(ex_flags & TAIR_HASH_SET_KEEPTTL)) {
         g_expire_algorithm.delete(ctx, dbid, argv[1], tair_hash_obj, skey, tair_hash_val->expire);
-        tair_hash_val->expire = 0;
+        ftSetExpire(&tair_hash_obj->hash, tair_hash_val, 0);
     }
 
     if (milliseconds > 0) {
@@ -1134,37 +1406,12 @@ int TairHashTypeHset_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv,
         } else {
             g_expire_algorithm.update(ctx, dbid, argv[1], tair_hash_obj, skey, tair_hash_val->expire, milliseconds);
         }
-        tair_hash_val->expire = milliseconds;
+        ftSetExpire(&tair_hash_obj->hash, tair_hash_val, milliseconds);
     }
 
-    if (tair_hash_val->value) {
-        RedisModule_FreeString(NULL, tair_hash_val->value);
-    }
+    RedisModule_ReplyWithLongLong(ctx, nokey ? 1 : 0);
 
-    tair_hash_val->value = ownString(argv[3]);
-    if (nokey) {
-        m_dictAdd(tair_hash_obj->hash, ownString(skey), tair_hash_val);
-        RedisModule_ReplyWithLongLong(ctx, 1);
-    } else {
-        RedisModule_ReplyWithLongLong(ctx, 0);
-    }
-
-    size_t vlen = 0, VSIZE_MAX = 7;
-    RedisModuleString **v = RedisModule_Alloc(sizeof(RedisModuleString *) * VSIZE_MAX);
-    v[vlen++] = RedisModule_CreateStringFromString(ctx, argv[1]);
-    v[vlen++] = RedisModule_CreateStringFromString(ctx, argv[2]);
-    v[vlen++] = RedisModule_CreateStringFromString(ctx, tair_hash_val->value);
-    if (version_p) {
-        v[vlen++] = RedisModule_CreateString(ctx, "ABS", 3);
-        v[vlen++] = RedisModule_CreateStringFromLongLong(ctx, tair_hash_val->version);
-    }
-    /* KEEPTTL can leave an expiry even without an explicit TTL argument. */
-    if (tair_hash_val->expire > 0) {
-        v[vlen++] = RedisModule_CreateString(ctx, "PXAT", 4);
-        v[vlen++] = RedisModule_CreateStringFromLongLong(ctx, tair_hash_val->expire);
-    }
-    RedisModule_Replicate(ctx, "EXHSET", "v", v, vlen);
-    RedisModule_Free(v);
+    replicateFieldState(ctx, argv[1], argv[2], argv[3], tair_hash_val);
     return REDISMODULE_OK;
 }
 
@@ -1175,10 +1422,11 @@ int TairHashTypeHsetNx_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **arg
     if (argc != 4) {
         return RedisModule_WrongArity(ctx);
     }
+    if (!fieldArgsFit(ctx, argv, 2, 3, 2, 1)) {
+        return REDISMODULE_ERR;
+    }
 
-    g_expire_algorithm.passiveExpire(ctx, RedisModule_GetSelectedDb(ctx), argv[1]);
-
-    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE);
+    RedisModuleKey *key = openKeyAfterPassiveExpire(ctx, RedisModule_GetSelectedDb(ctx), argv[1]);
     int type = RedisModule_KeyType(key);
     if (REDISMODULE_KEYTYPE_EMPTY != type && RedisModule_ModuleTypeGetType(key) != TairHashType) {
         RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
@@ -1198,21 +1446,18 @@ int TairHashTypeHsetNx_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **arg
 
     /* An expired field is absent, even before expiry has removed it. */
     fieldExpireIfNeeded(ctx, RedisModule_GetSelectedDb(ctx), pkey, tair_hash_obj, skey, 0);
-    TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, skey);
-    if (tair_hash_val == NULL) {
-        tair_hash_val = createTairHashVal();
-        tair_hash_val->expire = 0;
-    } else {
+    if (fieldLookup(tair_hash_obj, skey) != NULL) {
         RedisModule_ReplyWithLongLong(ctx, 0);
         return REDISMODULE_OK;
     }
 
-    tair_hash_val->value = ownString(svalue);
-    m_dictAdd(tair_hash_obj->hash, ownString(skey), tair_hash_val);
+    TairHashField *tair_hash_val = fieldInsert(tair_hash_obj, skey, svalue);
+    /* A new field starts at version 1, as with EXHSET; version 0 means "no version". From the
+     * replication stream or the AOF the command states a field at version 0 instead: TairHash
+     * 1.x and the compat format have no other way to write one. */
+    tair_hash_val->version = isRestoringState(ctx) ? 0 : 1;
 
-    /* Through RedisModule_Replicate, as the deletions of expired fields above went: the module API
-     * does not order RedisModule_ReplicateVerbatim with them. */
-    RedisModule_Replicate(ctx, "EXHSETNX", "sss", pkey, skey, svalue);
+    replicateFieldState(ctx, pkey, skey, svalue, tair_hash_val);
     RedisModule_ReplyWithLongLong(ctx, 1);
     return REDISMODULE_OK;
 }
@@ -1224,11 +1469,11 @@ int TairHashTypeHmset_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv
     if (argc < 4 || (argc % 2) == 1) {
         return RedisModule_WrongArity(ctx);
     }
+    if (!fieldArgsFit(ctx, argv, 2, argc, 2, 1)) {
+        return REDISMODULE_ERR;
+    }
 
-    g_expire_algorithm.passiveExpire(ctx, RedisModule_GetSelectedDb(ctx), argv[1]);
-
-    int nokey;
-    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE);
+    RedisModuleKey *key = openKeyAfterPassiveExpire(ctx, RedisModule_GetSelectedDb(ctx), argv[1]);
     int type = RedisModule_KeyType(key);
     if (REDISMODULE_KEYTYPE_EMPTY != type && RedisModule_ModuleTypeGetType(key) != TairHashType) {
         RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
@@ -1255,27 +1500,20 @@ int TairHashTypeHmset_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv
         RedisModule_ModuleTypeSetValue(key, TairHashType, tair_hash_obj);
     }
 
+    FieldStateBatch batch;
+    fieldStateBatchInit(&batch, ctx, argv[1], (argc - 2) / 2);
     for (int i = 2; i < argc; i += 2) {
-        TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, argv[i]);
+        TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, argv[i]);
         if (tair_hash_val == NULL) {
-            nokey = 1;
-            tair_hash_val = createTairHashVal();
-            tair_hash_val->expire = 0;
+            tair_hash_val = fieldInsert(tair_hash_obj, argv[i], argv[i + 1]);
         } else {
-            nokey = 0;
-            if (tair_hash_val->value) {
-                RedisModule_FreeString(NULL, tair_hash_val->value);
-            }
+            tair_hash_val = fieldSetValue(tair_hash_obj, tair_hash_val, argv[i + 1]);
         }
-        tair_hash_val->value = ownString(argv[i + 1]);
         tair_hash_val->version++;
-        if (nokey) {
-            m_dictAdd(tair_hash_obj->hash, ownString(argv[i]), tair_hash_val);
-        }
+        fieldStateBatchAdd(&batch, argv[i], argv[i + 1], tair_hash_val);
     }
+    fieldStateBatchFlush(&batch);
 
-    /* As in EXHSETNX. */
-    RedisModule_Replicate(ctx, "EXHMSET", "v", argv + 1, (size_t)(argc - 1));
     RedisModule_ReplyWithSimpleString(ctx, "OK");
     return REDISMODULE_OK;
 }
@@ -1287,10 +1525,11 @@ int TairHashTypeHmsetWithOpts_RedisCommand(RedisModuleCtx *ctx, RedisModuleStrin
     if (argc < 6 || ((argc - 2) % 4) != 0) {
         return RedisModule_WrongArity(ctx);
     }
+    if (!fieldArgsFit(ctx, argv, 2, argc, 4, 1)) {
+        return REDISMODULE_ERR;
+    }
 
-    g_expire_algorithm.passiveExpire(ctx, RedisModule_GetSelectedDb(ctx), argv[1]);
-
-    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE);
+    RedisModuleKey *key = openKeyAfterPassiveExpire(ctx, RedisModule_GetSelectedDb(ctx), argv[1]);
     int type = RedisModule_KeyType(key);
     if (REDISMODULE_KEYTYPE_EMPTY != type && RedisModule_ModuleTypeGetType(key) != TairHashType) {
         RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
@@ -1323,7 +1562,7 @@ int TairHashTypeHmsetWithOpts_RedisCommand(RedisModuleCtx *ctx, RedisModuleStrin
             continue;
         }
         fieldExpireIfNeeded(ctx, dbid, argv[1], tair_hash_obj, argv[i], 0);
-        TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, argv[i]);
+        TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, argv[i]);
         if (tair_hash_val != NULL && ver != 0 && tair_hash_val->version != ver) {
             abortWrite(ctx, key, argv[1], tair_hash_obj);
             RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_VERSION);
@@ -1344,31 +1583,20 @@ int TairHashTypeHmsetWithOpts_RedisCommand(RedisModuleCtx *ctx, RedisModuleStrin
         RedisModule_ModuleTypeSetValue(key, TairHashType, tair_hash_obj);
     }
 
-    size_t vlen = 0;
-    RedisModuleString **v = RedisModule_Alloc(sizeof(RedisModuleString *) * 7);
-
+    FieldStateBatch batch;
+    fieldStateBatchInit(&batch, ctx, argv[1], (argc - 2) / 4);
     for (int i = 2; i < argc; i += 4) {
-        if (RedisModule_StringToLongLong(argv[i + 3], &when) != REDISMODULE_OK) {
-            RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_SYNTAX);
-            return REDISMODULE_ERR;
-        }
+        /* Validated by the loop above. */
+        RedisModule_StringToLongLong(argv[i + 3], &when);
 
-        TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, argv[i]);
+        TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, argv[i]);
         if (tair_hash_val == NULL) {
-            tair_hash_val = createTairHashVal();
-            tair_hash_val->expire = 0;
-            tair_hash_val->version = 0;
-            tair_hash_val->value = NULL;
+            tair_hash_val = fieldInsert(tair_hash_obj, argv[i], argv[i + 1]);
             nokey = 1;
         } else {
+            tair_hash_val = fieldSetValue(tair_hash_obj, tair_hash_val, argv[i + 1]);
             nokey = 0;
         }
-
-        if (tair_hash_val->value) {
-            RedisModule_FreeString(NULL, tair_hash_val->value);
-        }
-
-        tair_hash_val->value = ownString(argv[i + 1]);
         tair_hash_val->version++;
 
         /* Cannot overflow: the loop above checked it. */
@@ -1378,24 +1606,12 @@ int TairHashTypeHmsetWithOpts_RedisCommand(RedisModuleCtx *ctx, RedisModuleStrin
         } else {
             g_expire_algorithm.update(ctx, dbid, argv[1], tair_hash_obj, argv[i], tair_hash_val->expire, when);
         }
-        tair_hash_val->expire = when;
+        ftSetExpire(&tair_hash_obj->hash, tair_hash_val, when);
 
-        if (nokey) {
-            m_dictAdd(tair_hash_obj->hash, ownString(argv[i]), tair_hash_val);
-        }
-
-        v[vlen++] = RedisModule_CreateStringFromString(ctx, argv[1]);
-        v[vlen++] = RedisModule_CreateStringFromString(ctx, argv[i]);
-        v[vlen++] = RedisModule_CreateStringFromString(ctx, argv[i + 1]);
-        v[vlen++] = RedisModule_CreateString(ctx, "ABS", 3);
-        v[vlen++] = RedisModule_CreateStringFromLongLong(ctx, tair_hash_val->version);
-        v[vlen++] = RedisModule_CreateString(ctx, "PXAT", 4);
-        v[vlen++] = RedisModule_CreateStringFromLongLong(ctx, tair_hash_val->expire);
-        RedisModule_Replicate(ctx, "EXHSET", "v", v, vlen);
-        vlen = 0;
+        fieldStateBatchAdd(&batch, argv[i], argv[i + 1], tair_hash_val);
     }
+    fieldStateBatchFlush(&batch);
 
-    RedisModule_Free(v);
     RedisModule_ReplyWithSimpleString(ctx, "OK");
     return REDISMODULE_OK;
 }
@@ -1465,14 +1681,14 @@ int TairHashTypeHpersist_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **a
         return REDISMODULE_OK;
     }
 
-    TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, argv[2]);
+    TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, argv[2]);
     if (tair_hash_val == NULL || !tair_hash_val->expire) {
         RedisModule_ReplyWithLongLong(ctx, 0);
         return REDISMODULE_OK;
     }
 
     g_expire_algorithm.delete(ctx, dbid, argv[1], tair_hash_obj, argv[2], tair_hash_val->expire);
-    tair_hash_val->expire = 0;
+    ftSetExpire(&tair_hash_obj->hash, tair_hash_val, 0);
     RedisModule_ReplyWithLongLong(ctx, 1);
 
     /* EXHSET ABS rejects nonpositive versions loaded from older dumps. */
@@ -1481,11 +1697,7 @@ int TairHashTypeHpersist_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **a
         return REDISMODULE_OK;
     }
 
-    /* Older servers can expire the field during replay. Restore it by value so replication
-     * never shares the hash's string with the lazyfree thread. */
-    size_t len;
-    const char *value = RedisModule_StringPtrLen(tair_hash_val->value, &len);
-    RedisModule_Replicate(ctx, "EXHSET", "ssbcl", argv[1], argv[2], value, len, "abs", tair_hash_val->version);
+    replicateFieldMeta(ctx, argv[1], argv[2], tair_hash_val);
     return REDISMODULE_OK;
 }
 
@@ -1525,7 +1737,7 @@ int TairHashTypeHver_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv,
         field_expired = 1;
     }
 
-    TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, argv[2]);
+    TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, argv[2]);
     if (field_expired || tair_hash_val == NULL) {
         RedisModule_ReplyWithLongLong(ctx, -2);
     } else {
@@ -1557,9 +1769,7 @@ int TairHashTypeHsetVer_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **ar
         return REDISMODULE_ERR;
     }
 
-    g_expire_algorithm.passiveExpire(ctx, RedisModule_GetSelectedDb(ctx), argv[1]);
-
-    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE);
+    RedisModuleKey *key = openKeyAfterPassiveExpire(ctx, RedisModule_GetSelectedDb(ctx), argv[1]);
     int type = RedisModule_KeyType(key);
     if (REDISMODULE_KEYTYPE_EMPTY != type && RedisModule_ModuleTypeGetType(key) != TairHashType) {
         RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
@@ -1579,7 +1789,7 @@ int TairHashTypeHsetVer_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **ar
         return REDISMODULE_ERR;
     }
 
-    TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, argv[2]);
+    TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, argv[2]);
     if (tair_hash_val == NULL) {
         RedisModule_ReplyWithLongLong(ctx, 0);
         return REDISMODULE_OK;
@@ -1594,8 +1804,7 @@ int TairHashTypeHsetVer_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **ar
 
     tair_hash_val->version = version;
     RedisModule_ReplyWithLongLong(ctx, 1);
-    /* As in EXHSETNX: passive expiry above may have replicated deletions. */
-    RedisModule_Replicate(ctx, "EXHSETVER", "sss", argv[1], argv[2], argv[3]);
+    replicateFieldMeta(ctx, argv[1], argv[2], tair_hash_val);
     return REDISMODULE_OK;
 }
 
@@ -1606,6 +1815,9 @@ int TairHashTypeHincrBy_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **ar
     if (argc < 4) {
         return RedisModule_WrongArity(ctx);
     }
+    if (!fieldArgsFit(ctx, argv, 2, 3, 1, 0)) {
+        return REDISMODULE_ERR;
+    }
 
     long long milliseconds = 0, expire = 0, incr = 0, version = 0, min = 0, max = 0;
     RedisModuleString *expire_p = NULL;
@@ -1614,9 +1826,7 @@ int TairHashTypeHincrBy_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **ar
     int ex_flags = TAIR_HASH_SET_NO_FLAGS;
     int nokey;
 
-    g_expire_algorithm.passiveExpire(ctx, RedisModule_GetSelectedDb(ctx), argv[1]);
-
-    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE);
+    RedisModuleKey *key = openKeyAfterPassiveExpire(ctx, RedisModule_GetSelectedDb(ctx), argv[1]);
     int type = RedisModule_KeyType(key);
     if (REDISMODULE_KEYTYPE_EMPTY != type && RedisModule_ModuleTypeGetType(key) != TairHashType) {
         RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
@@ -1725,29 +1935,16 @@ int TairHashTypeHincrBy_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **ar
     tairHashObj *tair_hash_obj = type == REDISMODULE_KEYTYPE_EMPTY ? NULL : RedisModule_ModuleTypeGetValue(key);
 
     int dbid = RedisModule_GetSelectedDb(ctx);
+    TairHashField *tair_hash_val = NULL;
     if (tair_hash_obj) {
         fieldExpireIfNeeded(ctx, dbid, argv[1], tair_hash_obj, argv[2], 0);
+        tair_hash_val = fieldLookup(tair_hash_obj, skey);
     }
-    TairHashVal *tair_hash_val = NULL;
-    m_dictEntry *de = tair_hash_obj ? m_dictFind(tair_hash_obj->hash, skey) : NULL;
-    if (de == NULL) {
-        nokey = 1;
-        tair_hash_val = createTairHashVal();
-        tair_hash_val->expire = 0;
-        tair_hash_val->version = 0;
-    } else {
-        nokey = 0;
-        tair_hash_val = dictGetVal(de);
-        skey = dictGetKey(de);
-    }
+    nokey = tair_hash_val == NULL;
 
-    long long cur_val;
-    if (type == REDISMODULE_KEYTYPE_EMPTY || nokey) {
-        tair_hash_val->value = RedisModule_CreateStringFromLongLong(NULL, 0);
-        cur_val = 0;
-        tair_hash_val->version = 0;
-    } else {
-        if (RedisModule_StringToLongLong(tair_hash_val->value, &cur_val) != REDISMODULE_OK) {
+    long long cur_val = 0;
+    if (!nokey) {
+        if (!m_string2ll(fieldValue(tair_hash_val), tair_hash_val->value_len, &cur_val)) {
             RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_NOT_INTEGER);
             return REDISMODULE_ERR;
         }
@@ -1771,9 +1968,6 @@ int TairHashTypeHincrBy_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **ar
     }
 
     if ((incr < 0 && cur_val < 0 && incr < (LLONG_MIN - cur_val)) || (incr > 0 && cur_val > 0 && incr > (LLONG_MAX - cur_val)) || (max_p != NULL && cur_val + incr > max) || (min_p != NULL && cur_val + incr < min)) {
-        if (nokey) {
-            tairHashValRelease(tair_hash_val);
-        }
         abortWrite(ctx, key, argv[1], tair_hash_obj);
         RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_OVERFLOW);
         return REDISMODULE_ERR;
@@ -1785,18 +1979,19 @@ int TairHashTypeHincrBy_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **ar
         RedisModule_ModuleTypeSetValue(key, TairHashType, tair_hash_obj);
     }
 
+    cur_val += incr;
+    RedisModuleString *value = RedisModule_CreateStringFromLongLong(ctx, cur_val);
+    if (nokey) {
+        tair_hash_val = fieldInsert(tair_hash_obj, skey, value);
+    } else {
+        tair_hash_val = fieldSetValue(tair_hash_obj, tair_hash_val, value);
+    }
+
     if (ex_flags & (TAIR_HASH_SET_WITH_ABS_VER | TAIR_HASH_SET_WITH_GT_VER)) {
         tair_hash_val->version = version;
     } else {
         tair_hash_val->version += 1;
     }
-
-    cur_val += incr;
-
-    if (tair_hash_val->value) {
-        RedisModule_FreeString(NULL, tair_hash_val->value);
-    }
-    tair_hash_val->value = RedisModule_CreateStringFromLongLong(NULL, cur_val);
 
     if (expire_p && expire == 0) {
         milliseconds = 1;
@@ -1804,7 +1999,7 @@ int TairHashTypeHincrBy_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **ar
 
     if (milliseconds == 0 && !(ex_flags & TAIR_HASH_SET_KEEPTTL)) {
         g_expire_algorithm.delete(ctx, dbid, argv[1], tair_hash_obj, skey, tair_hash_val->expire);
-        tair_hash_val->expire = 0;
+        ftSetExpire(&tair_hash_obj->hash, tair_hash_val, 0);
     }
 
     if (milliseconds > 0) {
@@ -1813,23 +2008,10 @@ int TairHashTypeHincrBy_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **ar
         } else {
             g_expire_algorithm.update(ctx, dbid, argv[1], tair_hash_obj, skey, tair_hash_val->expire, milliseconds);
         }
-        tair_hash_val->expire = milliseconds;
+        ftSetExpire(&tair_hash_obj->hash, tair_hash_val, milliseconds);
     }
 
-    if (nokey) {
-        m_dictAdd(tair_hash_obj->hash, ownString(skey), tair_hash_val);
-    }
-
-    /* The value is replicated by content, not as the hash's own string: replication holds its
-     * arguments until the outermost command returns, and a later command of a transaction can
-     * free the hash on the lazyfree thread before that. */
-    if (tair_hash_val->expire > 0) {
-        RedisModule_Replicate(ctx, "EXHSET", "sslclcl", argv[1], argv[2], cur_val, "abs",
-                              tair_hash_val->version, "pxat", tair_hash_val->expire);
-    } else {
-        RedisModule_Replicate(ctx, "EXHSET", "sslcl", argv[1], argv[2], cur_val, "abs", tair_hash_val->version);
-    }
-
+    replicateFieldState(ctx, argv[1], argv[2], value, tair_hash_val);
     RedisModule_ReplyWithLongLong(ctx, cur_val);
     return REDISMODULE_OK;
 }
@@ -1842,6 +2024,9 @@ int TairHashTypeHincrByFloat_RedisCommand(RedisModuleCtx *ctx, RedisModuleString
     if (argc < 4) {
         return RedisModule_WrongArity(ctx);
     }
+    if (!fieldArgsFit(ctx, argv, 2, 3, 1, 0)) {
+        return REDISMODULE_ERR;
+    }
 
     long long milliseconds = 0, expire = 0, version = 0;
     long double incr = 0, min = 0, max = 0;
@@ -1851,9 +2036,7 @@ int TairHashTypeHincrByFloat_RedisCommand(RedisModuleCtx *ctx, RedisModuleString
     int ex_flags = TAIR_HASH_SET_NO_FLAGS;
     int nokey = 0;
 
-    g_expire_algorithm.passiveExpire(ctx, RedisModule_GetSelectedDb(ctx), argv[1]);
-
-    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE);
+    RedisModuleKey *key = openKeyAfterPassiveExpire(ctx, RedisModule_GetSelectedDb(ctx), argv[1]);
     int type = RedisModule_KeyType(key);
     if (REDISMODULE_KEYTYPE_EMPTY != type && RedisModule_ModuleTypeGetType(key) != TairHashType) {
         RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
@@ -1962,29 +2145,16 @@ int TairHashTypeHincrByFloat_RedisCommand(RedisModuleCtx *ctx, RedisModuleString
 
     RedisModuleString *skey = argv[2];
     int dbid = RedisModule_GetSelectedDb(ctx);
+    TairHashField *tair_hash_val = NULL;
     if (tair_hash_obj) {
         fieldExpireIfNeeded(ctx, dbid, argv[1], tair_hash_obj, argv[2], 0);
+        tair_hash_val = fieldLookup(tair_hash_obj, skey);
     }
-    m_dictEntry *de = tair_hash_obj ? m_dictFind(tair_hash_obj->hash, skey) : NULL;
-    TairHashVal *tair_hash_val = NULL;
-    if (de == NULL) {
-        nokey = 1;
-        tair_hash_val = createTairHashVal();
-        tair_hash_val->expire = 0;
-        tair_hash_val->version = 0;
-    } else {
-        nokey = 0;
-        tair_hash_val = dictGetVal(de);
-        skey = dictGetKey(de);
-    }
+    nokey = tair_hash_val == NULL;
 
-    long double cur_val;
-    if (type == REDISMODULE_KEYTYPE_EMPTY || nokey) {
-        tair_hash_val->value = RedisModule_CreateStringFromLongLong(NULL, 0);
-        cur_val = 0;
-        tair_hash_val->version = 0;
-    } else {
-        if (mstring2ld(tair_hash_val->value, &cur_val) != REDISMODULE_OK) {
+    long double cur_val = 0;
+    if (!nokey) {
+        if (!m_string2ld(fieldValue(tair_hash_val), tair_hash_val->value_len, &cur_val)) {
             RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_NOT_FLOAT);
             return REDISMODULE_ERR;
         }
@@ -2007,19 +2177,7 @@ int TairHashTypeHincrByFloat_RedisCommand(RedisModuleCtx *ctx, RedisModuleString
         }
     }
 
-    if (isnan(cur_val + incr) || isinf(cur_val + incr)) {
-        if (nokey) {
-            tairHashValRelease(tair_hash_val);
-        }
-        abortWrite(ctx, key, argv[1], tair_hash_obj);
-        RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_OVERFLOW);
-        return REDISMODULE_ERR;
-    }
-
-    if ((max_p != NULL && cur_val + incr > max) || (min_p != NULL && cur_val + incr < min)) {
-        if (nokey) {
-            tairHashValRelease(tair_hash_val);
-        }
+    if (isnan(cur_val + incr) || isinf(cur_val + incr) || (max_p != NULL && cur_val + incr > max) || (min_p != NULL && cur_val + incr < min)) {
         abortWrite(ctx, key, argv[1], tair_hash_obj);
         RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_OVERFLOW);
         return REDISMODULE_ERR;
@@ -2031,21 +2189,22 @@ int TairHashTypeHincrByFloat_RedisCommand(RedisModuleCtx *ctx, RedisModuleString
         RedisModule_ModuleTypeSetValue(key, TairHashType, tair_hash_obj);
     }
 
+    cur_val += incr;
+
+    char dbuf[MAX_LONG_DOUBLE_CHARS] = {0};
+    int dlen = m_ld2string(dbuf, sizeof(dbuf), cur_val, 1);
+    RedisModuleString *value = RedisModule_CreateString(ctx, dbuf, dlen);
+    if (nokey) {
+        tair_hash_val = fieldInsert(tair_hash_obj, skey, value);
+    } else {
+        tair_hash_val = fieldSetValue(tair_hash_obj, tair_hash_val, value);
+    }
+
     if (ex_flags & (TAIR_HASH_SET_WITH_ABS_VER | TAIR_HASH_SET_WITH_GT_VER)) {
         tair_hash_val->version = version;
     } else {
         tair_hash_val->version += 1;
     }
-
-    cur_val += incr;
-
-    char dbuf[MAX_LONG_DOUBLE_CHARS] = {0};
-    int dlen = m_ld2string(dbuf, sizeof(dbuf), cur_val, 1);
-
-    if (tair_hash_val->value) {
-        RedisModule_FreeString(NULL, tair_hash_val->value);
-    }
-    tair_hash_val->value = RedisModule_CreateString(NULL, dbuf, dlen);
 
     if (expire_p && expire == 0) {
         milliseconds = 1;
@@ -2053,7 +2212,7 @@ int TairHashTypeHincrByFloat_RedisCommand(RedisModuleCtx *ctx, RedisModuleString
 
     if (milliseconds == 0 && !(ex_flags & TAIR_HASH_SET_KEEPTTL)) {
         g_expire_algorithm.delete(ctx, dbid, argv[1], tair_hash_obj, skey, tair_hash_val->expire);
-        tair_hash_val->expire = 0;
+        ftSetExpire(&tair_hash_obj->hash, tair_hash_val, 0);
     }
 
     if (milliseconds > 0) {
@@ -2062,21 +2221,11 @@ int TairHashTypeHincrByFloat_RedisCommand(RedisModuleCtx *ctx, RedisModuleString
         } else {
             g_expire_algorithm.update(ctx, dbid, argv[1], tair_hash_obj, skey, tair_hash_val->expire, milliseconds);
         }
-        tair_hash_val->expire = milliseconds;
+        ftSetExpire(&tair_hash_obj->hash, tair_hash_val, milliseconds);
     }
 
-    if (nokey) {
-        m_dictAdd(tair_hash_obj->hash, ownString(skey), tair_hash_val);
-    }
-
-    /* By content, as in EXHINCRBY. */
-    if (tair_hash_val->expire > 0) {
-        RedisModule_Replicate(ctx, "EXHSET", "ssbclcl", argv[1], argv[2], dbuf, (size_t)dlen, "abs", tair_hash_val->version, "pxat",
-                              tair_hash_val->expire);
-    } else {
-        RedisModule_Replicate(ctx, "EXHSET", "ssbcl", argv[1], argv[2], dbuf, (size_t)dlen, "abs", tair_hash_val->version);
-    }
-    RedisModule_ReplyWithString(ctx, tair_hash_val->value);
+    replicateFieldState(ctx, argv[1], argv[2], value, tair_hash_val);
+    RedisModule_ReplyWithString(ctx, value);
     return REDISMODULE_OK;
 }
 
@@ -2119,11 +2268,11 @@ int TairHashTypeHget_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv,
         field_expire = 1;
     }
 
-    TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, skey);
+    TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, skey);
     if (field_expire || tair_hash_val == NULL) {
         RedisModule_ReplyWithNull(ctx);
     } else {
-        RedisModule_ReplyWithString(ctx, tair_hash_val->value);
+        replyWithFieldValue(ctx, tair_hash_val);
     }
 
     finishRead(ctx, key, pkey, tair_hash_obj, expired);
@@ -2166,12 +2315,12 @@ int TairHashTypeHgetWithVer_RedisCommand(RedisModuleCtx *ctx, RedisModuleString 
         field_expired = 1;
     }
 
-    TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, argv[2]);
+    TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, argv[2]);
     if (field_expired || tair_hash_val == NULL) {
         RedisModule_ReplyWithNull(ctx);
     } else {
         RedisModule_ReplyWithArray(ctx, 2);
-        RedisModule_ReplyWithString(ctx, tair_hash_val->value);
+        replyWithFieldValue(ctx, tair_hash_val);
         RedisModule_ReplyWithLongLong(ctx, tair_hash_val->version);
     }
     finishRead(ctx, key, argv[1], tair_hash_obj, expired);
@@ -2214,24 +2363,20 @@ int TairHashTypeHmget_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv
     }
 
     int dbid = RedisModule_GetSelectedDb(ctx);
-    int cn = 0;
-    RedisModule_ReplyWithArray(ctx, REDISMODULE_POSTPONED_ARRAY_LEN);
+    /* Exactly one element (possibly null) per requested field. */
+    RedisModule_ReplyWithArray(ctx, argc - 2);
     for (int ii = 2; ii < argc; ++ii) {
         if (readExpireIfNeeded(ctx, &expired, dbid, argv[1], tair_hash_obj, argv[ii])) {
             RedisModule_ReplyWithNull(ctx);
-            ++cn;
             continue;
         }
-        TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, argv[ii]);
+        TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, argv[ii]);
         if (tair_hash_val == NULL) {
             RedisModule_ReplyWithNull(ctx);
-            ++cn;
         } else {
-            RedisModule_ReplyWithString(ctx, tair_hash_val->value);
-            ++cn;
+            replyWithFieldValue(ctx, tair_hash_val);
         }
     }
-    RedisModule_ReplySetArrayLength(ctx, cn);
     finishRead(ctx, key, argv[1], tair_hash_obj, expired);
     return REDISMODULE_OK;
 }
@@ -2271,26 +2416,22 @@ int TairHashTypeHmgetWithVer_RedisCommand(RedisModuleCtx *ctx, RedisModuleString
     }
 
     int dbid = RedisModule_GetSelectedDb(ctx);
-    int cn = 0;
-    RedisModule_ReplyWithArray(ctx, REDISMODULE_POSTPONED_ARRAY_LEN);
+    /* Exactly one element (possibly null) per requested field. */
+    RedisModule_ReplyWithArray(ctx, argc - 2);
     for (int ii = 2; ii < argc; ++ii) {
         if (readExpireIfNeeded(ctx, &expired, dbid, argv[1], tair_hash_obj, argv[ii])) {
             RedisModule_ReplyWithNull(ctx);
-            ++cn;
             continue;
         }
-        TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, argv[ii]);
+        TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, argv[ii]);
         if (tair_hash_val == NULL) {
             RedisModule_ReplyWithNull(ctx);
-            ++cn;
         } else {
             RedisModule_ReplyWithArray(ctx, 2);
-            RedisModule_ReplyWithString(ctx, tair_hash_val->value);
+            replyWithFieldValue(ctx, tair_hash_val);
             RedisModule_ReplyWithLongLong(ctx, tair_hash_val->version);
-            ++cn;
         }
     }
-    RedisModule_ReplySetArrayLength(ctx, cn);
     finishRead(ctx, key, argv[1], tair_hash_obj, expired);
 
     return REDISMODULE_OK;
@@ -2321,17 +2462,15 @@ int TairHashTypeHdel_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv,
     }
 
     int dbid = RedisModule_GetSelectedDb(ctx);
-    TairHashVal *tair_hash_val = NULL;
     for (j = 2; j < argc; j++) {
         /* Internal will perform RedisModule_Replicate EXHDEL for replication */
         fieldExpireIfNeeded(ctx, dbid, argv[1], tair_hash_obj, argv[j], 0);
-        m_dictEntry *de = m_dictFind(tair_hash_obj->hash, argv[j]);
-        if (de) {
-            tair_hash_val = dictGetVal(de);
+        TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, argv[j]);
+        if (tair_hash_val) {
             if (tair_hash_val->expire > 0) {
                 g_expire_algorithm.delete(ctx, dbid, argv[1], tair_hash_obj, argv[j], tair_hash_val->expire);
             }
-            m_dictDelete(tair_hash_obj->hash, argv[j]);
+            fieldDelete(tair_hash_obj, argv[j]);
 
             RedisModule_Replicate(ctx, "EXHDEL", "ss", argv[1], argv[j]);
             deleted++;
@@ -2372,13 +2511,11 @@ int TairHashTypeHdelRepl_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **a
     }
 
     int dbid = RedisModule_GetSelectedDb(ctx);
-    TairHashVal *tair_hash_val = NULL;
-    m_dictEntry *de = m_dictFind(tair_hash_obj->hash, argv[2]);
-    if (de) {
-        tair_hash_val = dictGetVal(de);
+    TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, argv[2]);
+    if (tair_hash_val) {
         /* A field with a TTL leaves the expire indexes with the hash table. */
         g_expire_algorithm.delete(ctx, dbid, argv[1], tair_hash_obj, argv[2], tair_hash_val->expire);
-        m_dictDelete(tair_hash_obj->hash, argv[2]);
+        fieldDelete(tair_hash_obj, argv[2]);
         RedisModule_Replicate(ctx, "EXHDEL", "ss", argv[1], argv[2]);
         deleted++;
         delEmptyTairHashIfNeeded(ctx, key, argv[1], tair_hash_obj);
@@ -2436,13 +2573,13 @@ int TairHashTypeHdelWithVer_RedisCommand(RedisModuleCtx *ctx, RedisModuleString 
         /* Internal will perform RedisModule_Replicate EXHDEL for replication */
         fieldExpireIfNeeded(ctx, dbid, argv[1], tair_hash_obj, argv[j], 0);
 
-        TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, argv[j]);
+        TairHashField *tair_hash_val = fieldLookup(tair_hash_obj, argv[j]);
         if (tair_hash_val != NULL) {
             if (ver == 0 || ver == tair_hash_val->version) {
                 if (tair_hash_val->expire > 0) {
                     g_expire_algorithm.delete(ctx, dbid, argv[1], tair_hash_obj, argv[j], tair_hash_val->expire);
                 }
-                m_dictDelete(tair_hash_obj->hash, argv[j]);
+                fieldDelete(tair_hash_obj, argv[j]);
                 RedisModule_Replicate(ctx, "EXHDEL", "ss", argv[1], argv[j]);
                 deleted++;
             }
@@ -2495,22 +2632,20 @@ int TairHashTypeHlen_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv,
         return REDISMODULE_ERR;
     }
 
-    m_dictIterator *di;
-    m_dictEntry *de;
-
     if (noexp) {
-        TairHashVal *data;
-        di = m_dictGetIterator(tair_hash_obj->hash);
-        while ((de = m_dictNext(di)) != NULL) {
-            data = (TairHashVal *)dictGetVal(de);
-            if (isExpire(data->expire)) {
+        fieldTableIterator it;
+        TairHashField *f;
+        long long now = RedisModule_Milliseconds();
+        ftIterInitReadOnly(&it, &tair_hash_obj->hash);
+        while ((f = ftIterNext(&it)) != NULL) {
+            if (f->expire && now > f->expire) {
                 continue;
             }
             len++;
         }
-        m_dictReleaseIterator(di);
+        ftIterRelease(&it);
     } else {
-        len = dictSize(tair_hash_obj->hash);
+        len = ftSize(&tair_hash_obj->hash);
     }
 
     RedisModule_ReplyWithLongLong(ctx, len);
@@ -2554,7 +2689,7 @@ int TairHashTypeHexists_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **ar
         field_expired = 1;
     }
 
-    TairHashVal *tairHashval = m_dictFetchValue(tair_hash_obj->hash, argv[2]);
+    TairHashField *tairHashval = fieldLookup(tair_hash_obj, argv[2]);
     if (field_expired || tairHashval == NULL) {
         RedisModule_ReplyWithLongLong(ctx, 0);
     } else {
@@ -2597,17 +2732,15 @@ int TairHashTypeHstrlen_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **ar
     }
 
     int field_expired = 0;
-    size_t len = 0;
     int dbid = RedisModule_GetSelectedDb(ctx);
     if (readExpireIfNeeded(ctx, &expired, dbid, argv[1], tair_hash_obj, argv[2])) {
         field_expired = 1;
     }
-    TairHashVal *val = m_dictFetchValue(tair_hash_obj->hash, argv[2]);
+    TairHashField *val = fieldLookup(tair_hash_obj, argv[2]);
     if (field_expired || !val) {
         RedisModule_ReplyWithLongLong(ctx, 0);
     } else {
-        RedisModule_StringPtrLen(val->value, &len);
-        RedisModule_ReplyWithLongLong(ctx, len);
+        RedisModule_ReplyWithLongLong(ctx, val->value_len);
     }
 
     finishRead(ctx, key, argv[1], tair_hash_obj, expired);
@@ -2645,35 +2778,32 @@ int TairHashTypeHkeys_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv
         return REDISMODULE_ERR;
     }
 
-    TairHashVal *data;
-    RedisModuleString *skey;
+    TairHashField *data;
     uint64_t cn = 0;
 
-    m_dictIterator *di;
-    m_dictEntry *de;
+    fieldTableIterator it;
 
     int dbid = RedisModule_GetSelectedDb(ctx);
-    RedisModule_ReplyWithArray(ctx, REDISMODULE_POSTPONED_ARRAY_LEN);
-    di = m_dictGetSafeIterator(tair_hash_obj->hash);
-    while ((de = m_dictNext(di)) != NULL) {
-        skey = (RedisModuleString *)dictGetKey(de);
-#if defined(SORT_MODE) || defined(SLAB_MODE)
-        data = (TairHashVal *)dictGetVal(de);
-        if (isExpire(data->expire)) {
+    /* Without expiring fields nothing is filtered out, so the length is known up front
+     * and the reply avoids a deferred length (an extra reply-list node per read). Once
+     * that length is sent every field follows: none is checked against its expire. */
+    int exact = ftExpiring(&tair_hash_obj->hash) == 0;
+    RedisModule_ReplyWithArray(ctx, exact ? (long)ftSize(&tair_hash_obj->hash) : REDISMODULE_POSTPONED_ARRAY_LEN);
+    long long now = RedisModule_Milliseconds();
+    fullReadIterInit(&it, tair_hash_obj);
+    while ((data = ftIterNext(&it)) != NULL) {
+        if (!exact && fullReadSkips(ctx, &expired, dbid, argv[1], tair_hash_obj, data, now)) {
             continue;
         }
-#else
-        if (readExpireIfNeeded(ctx, &expired, dbid, argv[1], tair_hash_obj, skey)) {
-            continue;
-        }
-#endif
-        RedisModule_ReplyWithString(ctx, skey);
+        replyWithFieldName(ctx, data);
         cn++;
     }
-    m_dictReleaseIterator(di);
+    ftIterRelease(&it);
 
     finishRead(ctx, key, argv[1], tair_hash_obj, expired);
-    RedisModule_ReplySetArrayLength(ctx, cn);
+    if (!exact) {
+        RedisModule_ReplySetArrayLength(ctx, cn);
+    }
     return REDISMODULE_OK;
 }
 
@@ -2707,35 +2837,32 @@ int TairHashTypeHvals_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv
         return REDISMODULE_ERR;
     }
 
-    RedisModuleString *skey;
-    TairHashVal *data;
+    TairHashField *data;
     uint64_t cn = 0;
 
-    m_dictIterator *di;
-    m_dictEntry *de;
+    fieldTableIterator it;
 
     int dbid = RedisModule_GetSelectedDb(ctx);
-    RedisModule_ReplyWithArray(ctx, REDISMODULE_POSTPONED_ARRAY_LEN);
-    di = m_dictGetSafeIterator(tair_hash_obj->hash);
-    while ((de = m_dictNext(di)) != NULL) {
-        data = (TairHashVal *)dictGetVal(de);
-#if defined(SORT_MODE) || defined(SLAB_MODE)
-        if (isExpire(data->expire)) {
+    /* Without expiring fields nothing is filtered out, so the length is known up front
+     * and the reply avoids a deferred length (an extra reply-list node per read). Once
+     * that length is sent every field follows: none is checked against its expire. */
+    int exact = ftExpiring(&tair_hash_obj->hash) == 0;
+    RedisModule_ReplyWithArray(ctx, exact ? (long)ftSize(&tair_hash_obj->hash) : REDISMODULE_POSTPONED_ARRAY_LEN);
+    long long now = RedisModule_Milliseconds();
+    fullReadIterInit(&it, tair_hash_obj);
+    while ((data = ftIterNext(&it)) != NULL) {
+        if (!exact && fullReadSkips(ctx, &expired, dbid, argv[1], tair_hash_obj, data, now)) {
             continue;
         }
-#else
-        skey = (RedisModuleString *)dictGetKey(de);
-        if (readExpireIfNeeded(ctx, &expired, dbid, argv[1], tair_hash_obj, skey)) {
-            continue;
-        }
-#endif
-        RedisModule_ReplyWithString(ctx, data->value);
+        replyWithFieldValue(ctx, data);
         cn++;
     }
-    m_dictReleaseIterator(di);
+    ftIterRelease(&it);
 
     finishRead(ctx, key, argv[1], tair_hash_obj, expired);
-    RedisModule_ReplySetArrayLength(ctx, cn);
+    if (!exact) {
+        RedisModule_ReplySetArrayLength(ctx, cn);
+    }
     return REDISMODULE_OK;
 }
 
@@ -2770,41 +2897,38 @@ int tairHashGetAllGenericFunc(RedisModuleCtx *ctx, RedisModuleString **argv, int
         return REDISMODULE_ERR;
     }
 
-    TairHashVal *data;
-    RedisModuleString *skey;
+    TairHashField *data;
     uint64_t cn = 0;
 
-    m_dictIterator *di;
-    m_dictEntry *de;
+    fieldTableIterator it;
 
     int dbid = RedisModule_GetSelectedDb(ctx);
-    RedisModule_ReplyWithArray(ctx, REDISMODULE_POSTPONED_ARRAY_LEN);
-    di = m_dictGetSafeIterator(tair_hash_obj->hash);
-    while ((de = m_dictNext(di)) != NULL) {
-        skey = (RedisModuleString *)dictGetKey(de);
-        data = (TairHashVal *)dictGetVal(de);
-#if defined(SORT_MODE) || defined(SLAB_MODE)
-        if (isExpire(data->expire)) {
+    /* Without expiring fields nothing is filtered out, so the length is known up front
+     * and the reply avoids a deferred length (an extra reply-list node per read). Once
+     * that length is sent every field follows: none is checked against its expire. */
+    int exact = ftExpiring(&tair_hash_obj->hash) == 0;
+    RedisModule_ReplyWithArray(ctx, exact ? (long)ftSize(&tair_hash_obj->hash) * (returnVer > 0 ? 3 : 2) : REDISMODULE_POSTPONED_ARRAY_LEN);
+    long long now = RedisModule_Milliseconds();
+    fullReadIterInit(&it, tair_hash_obj);
+    while ((data = ftIterNext(&it)) != NULL) {
+        if (!exact && fullReadSkips(ctx, &expired, dbid, argv[1], tair_hash_obj, data, now)) {
             continue;
         }
-#else
-        if (readExpireIfNeeded(ctx, &expired, dbid, argv[1], tair_hash_obj, skey)) {
-            continue;
-        }
-#endif
-        RedisModule_ReplyWithString(ctx, skey);
+        replyWithFieldName(ctx, data);
         cn++;
-        RedisModule_ReplyWithString(ctx, data->value);
+        replyWithFieldValue(ctx, data);
         cn++;
         if (returnVer > 0) {
             RedisModule_ReplyWithLongLong(ctx, data->version);
             cn++;
         }
     }
-    m_dictReleaseIterator(di);
+    ftIterRelease(&it);
 
     finishRead(ctx, key, argv[1], tair_hash_obj, expired);
-    RedisModule_ReplySetArrayLength(ctx, cn);
+    if (!exact) {
+        RedisModule_ReplySetArrayLength(ctx, cn);
+    }
     return REDISMODULE_OK;
 }
 
@@ -2875,6 +2999,14 @@ int TairHashTypeHscan_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv
         }
     }
 
+    /* The matcher takes its lengths as ints. */
+    size_t pattern_len = 0;
+    const char *pattern_ptr = pattern ? RedisModule_StringPtrLen(pattern, &pattern_len) : NULL;
+    if (pattern_len > INT_MAX) {
+        RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_SYNTAX);
+        return REDISMODULE_ERR;
+    }
+
     tairHashObj *tair_hash_obj = NULL;
     if (type == REDISMODULE_KEYTYPE_EMPTY) {
         RedisModule_ReplyWithArray(ctx, 2);
@@ -2897,42 +3029,36 @@ int TairHashTypeHscan_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv
     long maxiterations = count * 10;
     list *keys = m_listCreate();
 
+    /* COUNT bounds the returned elements, a field and its value being two. */
     do {
-        cursor = m_dictScan(tair_hash_obj->hash, cursor, tairhashScanCallback, NULL, keys);
-    } while (cursor && maxiterations-- && listLength(keys) < (unsigned long)count);
+        cursor = ftScan(&tair_hash_obj->hash, cursor, tairhashScanCallback, keys);
+    } while (cursor && maxiterations-- && 2 * listLength(keys) < (unsigned long)count);
 
     m_listNode *node, *nextnode;
     node = listFirst(keys);
 
     int dbid = RedisModule_GetSelectedDb(ctx);
-    /* Step 3: Filter elements. */
+    long long now = RedisModule_Milliseconds();
+    /* Step 3: Filter elements. An expired field is deleted here, so its list node must
+     * not be dereferenced afterwards. */
     while (node) {
-        RedisModuleString *skey = listNodeValue(node);
+        TairHashField *f = listNodeValue(node);
         nextnode = listNextNode(node);
         int filter = 0;
 
         /* Filter element if it does not match the pattern. */
-        if (!filter && pattern) {
-            if (!mstrmatchlen(pattern, skey, 0))
-                filter = 1;
-        }
-
-        /* Filter element if it is an expired key. */
-        if (!filter && readExpireIfNeeded(ctx, &expired, dbid, argv[1], tair_hash_obj, skey)) {
+        if (pattern_ptr && !m_stringmatchlen(pattern_ptr, pattern_len, fieldName(f), f->name_len, 0)) {
             filter = 1;
         }
 
-        /* Remove the element and its associated value if needed. */
+        /* Filter element if it is an expired key. */
+        if (!filter && f->expire && f->expire <= now && readExpireIfNeeded(ctx, &expired, dbid, argv[1], tair_hash_obj, fieldNameString(ctx, f))) {
+            filter = 1;
+        }
+
         if (filter) {
             m_listDelNode(keys, node);
         }
-
-        node = nextnode;
-        nextnode = listNextNode(node);
-        if (filter) {
-            m_listDelNode(keys, node);
-        }
-
         node = nextnode;
     }
 
@@ -2940,10 +3066,11 @@ int TairHashTypeHscan_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv
     RedisModule_ReplyWithArray(ctx, 2);
     RedisModule_ReplyWithString(ctx, RedisModule_CreateStringFromLongLong(ctx, cursor));
 
-    RedisModule_ReplyWithArray(ctx, listLength(keys));
+    RedisModule_ReplyWithArray(ctx, 2 * listLength(keys));
     while ((node = listFirst(keys)) != NULL) {
-        RedisModuleString *skey = listNodeValue(node);
-        RedisModule_ReplyWithString(ctx, skey);
+        TairHashField *f = listNodeValue(node);
+        replyWithFieldName(ctx, f);
+        replyWithFieldValue(ctx, f);
         m_listDelNode(keys, node);
     }
 
@@ -2966,6 +3093,8 @@ int TairHashTypeActiveExpireInfo_RedisCommand(RedisModuleCtx *ctx, RedisModuleSt
         ctx,
         "\r\n"
         "# Active expire statistics\r\n"
+        "tair_hash_active_expire_mode:%s\r\n"
+        "tair_hash_expiring_keys:%llu\r\n"
         "enable_active_expire:%ld\r\n"
         "tair_hash_active_expire_period:%ld\r\n"
         "tair_hash_active_expire_keys_per_loop:%ld\r\n"
@@ -2974,6 +3103,8 @@ int TairHashTypeActiveExpireInfo_RedisCommand(RedisModuleCtx *ctx, RedisModuleSt
         "tair_hash_active_expire_max_time_msec:%ld\r\n"
         "tair_hash_active_expire_avg_time_msec:%ld\r\n"
         "tair_hash_passive_expire_keys_per_loop:%ld\r\n",
+        TAIRHASH_EXPIRE_MODE_NAME,
+        expiringKeyCount(),
         (long)g_expire_algorithm.enable_active_expire,
         (long)g_expire_algorithm.active_expire_period,
         (long)g_expire_algorithm.keys_per_active_loop,
@@ -3005,10 +3136,157 @@ int TairHashTypeActiveExpireInfo_RedisCommand(RedisModuleCtx *ctx, RedisModuleSt
     return REDISMODULE_OK;
 }
 
+/* Returns the tairhash at an open key, creating it when the key is empty, or NULL
+ * (after replying WRONGTYPE) when the key holds another type. */
+static tairHashObj *getOrCreateTairHash(RedisModuleCtx *ctx, RedisModuleKey *key, RedisModuleString *keyname) {
+    if (RedisModule_KeyType(key) == REDISMODULE_KEYTYPE_EMPTY) {
+        tairHashObj *o = createTairHashTypeObject();
+        o->key = RedisModule_CreateStringFromString(NULL, keyname);
+        RedisModule_ModuleTypeSetValue(key, TairHashType, o);
+        return o;
+    }
+    if (RedisModule_ModuleTypeGetType(key) != TairHashType) {
+        RedisModule_ReplyWithError(ctx, REDISMODULE_ERRORMSG_WRONGTYPE);
+        return NULL;
+    }
+    return RedisModule_ModuleTypeGetValue(key);
+}
+
+/* EXHMSETREPL <key> <layout> <field> <value> <version> <expire> [...]
+ *
+ * Internal: sets each field to exactly the given state (expire is an absolute unix time
+ * in milliseconds, 0 for none), creating the hash if needed. Emitted by write commands
+ * and AOF rewrite in the state replication format; rejected from regular clients.
+ * Version 0 is accepted: fields written before EXHSETNX started at version 1 carry it. */
+int TairHashTypeHmsetRepl_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+    RedisModule_AutoMemory(ctx);
+
+    if (argc < 3 + FIELD_STATE_ARGS || (argc - 3) % FIELD_STATE_ARGS != 0) {
+        return RedisModule_WrongArity(ctx);
+    }
+    if (!mayRestoreState(ctx)) {
+        RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_INTERNAL_CMD);
+        return REDISMODULE_ERR;
+    }
+    long long layout;
+    if (RedisModule_StringToLongLong(argv[2], &layout) != REDISMODULE_OK || layout != FIELD_STATE_LAYOUT) {
+        return rejectStateCommand(ctx, "EXHMSETREPL", TAIRHASH_ERRORMSG_REPL_LAYOUT);
+    }
+
+    /* The master decided these values; they are restored as they are. No write leaves a
+     * negative version or expire, and the expire indexes and EXHVER's replies rely on that. */
+    long long version, expire;
+    for (int i = 3; i < argc; i += FIELD_STATE_ARGS) {
+        if (RedisModule_StringToLongLong(argv[i + 2], &version) != REDISMODULE_OK || RedisModule_StringToLongLong(argv[i + 3], &expire) != REDISMODULE_OK ||
+            version < 0 || expire < 0) {
+            return rejectStateCommand(ctx, "EXHMSETREPL", TAIRHASH_ERRORMSG_SYNTAX);
+        }
+    }
+    if (!fieldArgsFit(ctx, argv, 3, argc, FIELD_STATE_ARGS, 1)) {
+        RedisModule_Log(ctx, "warning", "EXHMSETREPL rejected, the write it carries is lost: %s", TAIRHASH_ERRORMSG_FIELD_TOO_LONG);
+        return REDISMODULE_ERR;
+    }
+
+    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE);
+    tairHashObj *o = getOrCreateTairHash(ctx, key, argv[1]);
+    if (o == NULL) {
+        RedisModule_Log(ctx, "warning", "EXHMSETREPL rejected, the write it carries is lost: %s", REDISMODULE_ERRORMSG_WRONGTYPE);
+        return REDISMODULE_ERR;
+    }
+
+    int dbid = RedisModule_GetSelectedDb(ctx);
+    for (int i = 3; i < argc; i += FIELD_STATE_ARGS) {
+        RedisModuleString *field = argv[i];
+        RedisModule_StringToLongLong(argv[i + 2], &version);
+        RedisModule_StringToLongLong(argv[i + 3], &expire);
+
+        TairHashField *f = fieldLookup(o, field);
+        if (f != NULL) {
+            f = fieldSetValue(o, f, argv[i + 1]);
+        } else {
+            f = fieldInsert(o, field, argv[i + 1]);
+        }
+        f->version = version;
+        setFieldExpire(ctx, dbid, argv[1], o, field, f, expire);
+    }
+
+    RedisModule_ReplicateVerbatim(ctx);
+    RedisModule_ReplyWithSimpleString(ctx, "OK");
+    return REDISMODULE_OK;
+}
+
+/* EXHMETAREPL <key> <layout> <field> <version> <expire> [...]
+ *
+ * Internal: sets the version and expire (an absolute unix time in milliseconds, 0 for none) of
+ * existing fields to what a write that left their values alone decided. Emitted by the
+ * EXHEXPIRE family, EXHPERSIST and EXHSETVER in the state replication format; rejected from
+ * regular clients. A field that does not exist is an error: a node holds every field its
+ * master or its AOF goes on to update. */
+int TairHashTypeHmetaRepl_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+    RedisModule_AutoMemory(ctx);
+
+    if (argc < 3 + FIELD_META_ARGS || (argc - 3) % FIELD_META_ARGS != 0) {
+        return RedisModule_WrongArity(ctx);
+    }
+    if (!mayRestoreState(ctx)) {
+        RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_INTERNAL_CMD);
+        return REDISMODULE_ERR;
+    }
+    long long layout, version, expire;
+    if (RedisModule_StringToLongLong(argv[2], &layout) != REDISMODULE_OK || layout != FIELD_META_LAYOUT) {
+        return rejectStateCommand(ctx, "EXHMETAREPL", TAIRHASH_ERRORMSG_REPL_LAYOUT);
+    }
+    for (int i = 3; i < argc; i += FIELD_META_ARGS) {
+        if (RedisModule_StringToLongLong(argv[i + 1], &version) != REDISMODULE_OK || RedisModule_StringToLongLong(argv[i + 2], &expire) != REDISMODULE_OK ||
+            version < 0 || expire < 0) {
+            return rejectStateCommand(ctx, "EXHMETAREPL", TAIRHASH_ERRORMSG_SYNTAX);
+        }
+    }
+
+    RedisModuleKey *key = RedisModule_OpenKey(ctx, argv[1], REDISMODULE_READ | REDISMODULE_WRITE);
+    int type = RedisModule_KeyType(key);
+    if (type != REDISMODULE_KEYTYPE_EMPTY && RedisModule_ModuleTypeGetType(key) != TairHashType) {
+        return rejectStateCommand(ctx, "EXHMETAREPL", REDISMODULE_ERRORMSG_WRONGTYPE);
+    }
+
+    int missing = 0;
+    if (type != REDISMODULE_KEYTYPE_EMPTY) {
+        tairHashObj *o = RedisModule_ModuleTypeGetValue(key);
+        int dbid = RedisModule_GetSelectedDb(ctx);
+        for (int i = 3; i < argc; i += FIELD_META_ARGS) {
+            TairHashField *f = fieldLookup(o, argv[i]);
+            if (f == NULL) {
+                missing++;
+                continue;
+            }
+            RedisModule_StringToLongLong(argv[i + 1], &version);
+            RedisModule_StringToLongLong(argv[i + 2], &expire);
+            f->version = version;
+            setFieldExpire(ctx, dbid, argv[1], o, argv[i], f, expire);
+        }
+    } else {
+        missing = (argc - 3) / FIELD_META_ARGS;
+    }
+    RedisModule_ReplicateVerbatim(ctx);
+    /* The master changed fields this node does not have: the two have diverged. The error reply
+     * hands that to the server, which counts it and stops the node if it is configured to
+     * (propagation-error-behavior); the fields that do exist are updated all the same. */
+    if (missing) {
+        RedisModule_Log(ctx, "warning", "EXHMETAREPL: %d of the fields it updates do not exist on this node", missing);
+        RedisModule_ReplyWithError(ctx, TAIRHASH_ERRORMSG_REPL_NO_FIELD);
+        return REDISMODULE_ERR;
+    }
+    RedisModule_ReplyWithSimpleString(ctx, "OK");
+    return REDISMODULE_OK;
+}
+
 /* ========================== "tairhashtype" type methods ======================= */
 
 void *TairHashTypeRdbLoad(RedisModuleIO *rdb, int encver) {
-    REDISMODULE_NOT_USED(encver);
+    if (encver > TAIRHASH_ENCVER) {
+        RedisModule_LogIOError(rdb, "warning", "tairhash: unsupported encoding version %d (this module reads up to %d)", encver, TAIRHASH_ENCVER);
+        return NULL;
+    }
 
     tairHashObj *o = createTairHashTypeObject();
     uint64_t len = RedisModule_LoadUnsigned(rdb);
@@ -3022,32 +3300,43 @@ void *TairHashTypeRdbLoad(RedisModuleIO *rdb, int encver) {
     } else {
         o->key = saved_key;
     }
+    /* The count sizes the table, up to a bound: a corrupt count must not make it allocate
+     * without limit before the first field is read. */
+    if (len) {
+        ftExpand(&o->hash, len < TAIRHASH_RDB_PRESIZE_MAX ? len : TAIRHASH_RDB_PRESIZE_MAX);
+    }
 
     int dbid = RedisModule_GetDbIdFromIO ? RedisModule_GetDbIdFromIO(rdb) : 0;
 
-    RedisModuleString *skey;
-    long long version, expire;
-    RedisModuleString *value;
-
     while (len--) {
-        skey = RedisModule_LoadString(rdb);
-        version = RedisModule_LoadUnsigned(rdb);
-        expire = RedisModule_LoadUnsigned(rdb);
-        value = RedisModule_LoadString(rdb);
+        size_t name_len, value_len;
+        char *name = RedisModule_LoadStringBuffer(rdb, &name_len);
+        long long version = RedisModule_LoadUnsigned(rdb);
+        long long expire = RedisModule_LoadUnsigned(rdb);
+        char *value = RedisModule_LoadStringBuffer(rdb, &value_len);
+        if (name_len > FT_NAME_MAX_LEN || value_len > FT_VALUE_MAX_LEN || ftFind(&o->hash, name, name_len) != NULL) {
+            RedisModule_LogIOError(rdb, "warning", "tairhash: a field is repeated or too long, the value is corrupt");
+            RedisModule_Free(name);
+            RedisModule_Free(value);
+            tairHashTypeReleaseObject(o);
+            return NULL;
+        }
         /* Earlier releases could store a negative expire. It is a time long past, as is 1, which a
          * TTL of 0 stores, and the expire indexes count on an expire being positive. */
         if (expire < 0) {
             expire = 1;
         }
-        TairHashVal *hashv = createTairHashVal();
-        hashv->version = version;
-        hashv->expire = expire;
-        /* Loaded strings belong to the module already. */
-        hashv->value = value;
-        m_dictAdd(o->hash, skey, hashv);
-        if (hashv->expire) {
-            g_expire_algorithm.insert(NULL, dbid, NULL, o, skey, hashv->expire);
+        TairHashField *f = fieldCreate(name, name_len, value, value_len);
+        f->version = version;
+        f->expire = expire;
+        ftAdd(&o->hash, f);
+        if (expire) {
+            RedisModuleString *field = RedisModule_CreateString(NULL, name, name_len);
+            g_expire_algorithm.insert(NULL, dbid, NULL, o, field, expire);
+            RedisModule_FreeString(NULL, field);
         }
+        RedisModule_Free(name);
+        RedisModule_Free(value);
     }
 
     return o;
@@ -3055,52 +3344,93 @@ void *TairHashTypeRdbLoad(RedisModuleIO *rdb, int encver) {
 
 void TairHashTypeRdbSave(RedisModuleIO *rdb, void *value) {
     tairHashObj *o = (tairHashObj *)value;
-    RedisModuleString *skey;
 
-    m_dictIterator *di;
-    m_dictEntry *de;
+    RedisModule_SaveUnsigned(rdb, ftSize(&o->hash));
+    RedisModule_SaveString(rdb, o->key);
 
-    if (o->hash) {
-        RedisModule_SaveUnsigned(rdb, dictSize(o->hash));
-        RedisModule_SaveString(rdb, o->key);
+    fieldTableIterator it;
+    TairHashField *f;
+    ftIterInitReadOnly(&it, &o->hash);
+    while ((f = ftIterNext(&it)) != NULL) {
+        RedisModule_SaveStringBuffer(rdb, fieldName(f), f->name_len);
+        RedisModule_SaveUnsigned(rdb, f->version);
+        RedisModule_SaveUnsigned(rdb, f->expire);
+        RedisModule_SaveStringBuffer(rdb, fieldValue(f), f->value_len);
+    }
+    ftIterRelease(&it);
+}
 
-        di = m_dictGetIterator(o->hash);
-        while ((de = m_dictNext(di)) != NULL) {
-            skey = (RedisModuleString *)dictGetKey(de);
-            TairHashVal *val = (TairHashVal *)dictGetVal(de);
-            RedisModule_SaveString(rdb, skey);
-            RedisModule_SaveUnsigned(rdb, val->version);
-            RedisModule_SaveUnsigned(rdb, val->expire);
-            RedisModule_SaveString(rdb, val->value);
+/* Fields per EXHMSETREPL emitted by AOF rewrite in the state format: one command per
+ * field made the AOF large and its replay slow, an unbounded one would make a huge hash a
+ * huge command. */
+#define AOF_REWRITE_FIELDS_PER_CMD 64
+
+/* Emits one EXHMSETREPL and frees the field arguments (argv[0] and argv[1] are the caller's). */
+static void emitFieldStates(RedisModuleIO *aof, RedisModuleString **argv, int argc) {
+    RedisModule_EmitAOF(aof, "EXHMSETREPL", "v", argv, (size_t)argc);
+    for (int i = 2; i < argc; i++) {
+        if (argv[i] != g_zero_str) {
+            RedisModule_FreeString(NULL, argv[i]);
         }
-        m_dictReleaseIterator(di);
     }
 }
 
-void TairHashTypeAofRewrite(RedisModuleIO *aof, RedisModuleString *key, void *value) {
-    tairHashObj *o = (tairHashObj *)value;
-    RedisModuleString *skey;
+static void aofRewriteState(RedisModuleIO *aof, RedisModuleString *key, tairHashObj *o) {
+    RedisModuleString *argv[2 + FIELD_STATE_ARGS * AOF_REWRITE_FIELDS_PER_CMD];
+    int argc = 2;
+    /* The server passes a stack-allocated key, which the "v" format would try to retain. */
+    argv[0] = RedisModule_CreateStringFromString(NULL, key);
+    argv[1] = g_layout_str;
 
-    m_dictIterator *di;
-    m_dictEntry *de;
-
-    // TODO: rewrite to exhmset for big tairhash
-    if (o->hash) {
-        di = m_dictGetIterator(o->hash);
-        while ((de = m_dictNext(di)) != NULL) {
-            TairHashVal *val = (TairHashVal *)dictGetVal(de);
-            skey = (RedisModuleString *)dictGetKey(de);
-            if (val->expire) {
-                if (isExpire(val->expire)) {
-                    /* For expired field, we do not REWRITE it. */
-                    continue;
-                }
-                RedisModule_EmitAOF(aof, "EXHSET", "sssclcl", key, skey, val->value, "PXAT", val->expire, "ABS", val->version);
-            } else {
-                RedisModule_EmitAOF(aof, "EXHSET", "ssscl", key, skey, val->value, "ABS", val->version);
-            }
+    fieldTableIterator it;
+    TairHashField *f;
+    ftIterInitReadOnly(&it, &o->hash);
+    while ((f = ftIterNext(&it)) != NULL) {
+        argv[argc++] = RedisModule_CreateString(NULL, fieldName(f), f->name_len);
+        argv[argc++] = RedisModule_CreateString(NULL, fieldValue(f), f->value_len);
+        argv[argc++] = RedisModule_CreateStringFromLongLong(NULL, f->version);
+        argv[argc++] = f->expire ? RedisModule_CreateStringFromLongLong(NULL, f->expire) : g_zero_str;
+        if (argc == (int)(sizeof(argv) / sizeof(argv[0]))) {
+            emitFieldStates(aof, argv, argc);
+            argc = 2;
         }
-        m_dictReleaseIterator(di);
+    }
+    ftIterRelease(&it);
+    if (argc > 2) {
+        emitFieldStates(aof, argv, argc);
+    }
+    RedisModule_FreeString(NULL, argv[0]);
+}
+
+static void aofRewriteCompat(RedisModuleIO *aof, RedisModuleString *key, tairHashObj *o) {
+    fieldTableIterator it;
+    TairHashField *f;
+    ftIterInitReadOnly(&it, &o->hash);
+    while ((f = ftIterNext(&it)) != NULL) {
+        switch (fieldStateCommand(f->version, f->expire)) {
+        case FIELD_STATE_EXHSETNX:
+            RedisModule_EmitAOF(aof, "EXHSETNX", "sbb", key, fieldName(f), (size_t)f->name_len, fieldValue(f), (size_t)f->value_len);
+            break;
+        case FIELD_STATE_EXHSET:
+            RedisModule_EmitAOF(aof, "EXHSET", "sbbcl", key, fieldName(f), (size_t)f->name_len, fieldValue(f), (size_t)f->value_len, "ABS", f->version);
+            break;
+        case FIELD_STATE_EXHSET_PXAT:
+            RedisModule_EmitAOF(aof, "EXHSET", "sbbclcl", key, fieldName(f), (size_t)f->name_len, fieldValue(f), (size_t)f->value_len, "ABS", f->version,
+                                "PXAT", f->expire);
+            break;
+        }
+    }
+    ftIterRelease(&it);
+}
+
+/* Emits every field, expired or not: the commands logged after the fork apply to the hash as
+ * it was at the fork, where a field that expires while the rewrite runs still exists and may
+ * since have had its TTL extended. Fields that did expire are removed after loading. */
+void TairHashTypeAofRewrite(RedisModuleIO *aof, RedisModuleString *key, void *value) {
+    if (g_replication_format == REPLICATION_FORMAT_STATE) {
+        aofRewriteState(aof, key, value);
+    } else {
+        aofRewriteCompat(aof, key, value);
     }
 }
 
@@ -3112,12 +3442,6 @@ void TairHashTypeFree(void *value) {
 
 /* Set at load time when the server provides RedisModule_MallocSizeString (Redis 7.0+). */
 static size_t (*g_malloc_size_string)(RedisModuleString *str) = NULL;
-
-/* The allocator's size of ptr. Servers older than Redis 6.0 have no
- * RedisModule_MallocSize; they get `requested`, the size that was asked for. */
-static size_t allocSize(const void *ptr, size_t requested) {
-    return RedisModule_MallocSize ? RedisModule_MallocSize((void *)ptr) : requested;
-}
 
 /* Allocator size of a module string. A short string's bytes are embedded in its object's
  * allocation, whose size the allocator reports exactly; RedisModule_MallocSizeString
@@ -3138,27 +3462,14 @@ static size_t stringMallocSize(RedisModuleString *str) {
     return allocSize(str, 16) + len + 1;
 }
 
-/* What the hash actually holds in the allocator: object, dict and bucket tables,
- * entries, field and value strings and the expire index, which has its own copy of the
- * name of each field with a TTL. */
+/* What the hash actually holds in the allocator: the object (which embeds the field
+ * table), bucket arrays, fields, key name and the expire index with its own copies of
+ * the names of expiring fields. */
 static size_t tairHashMemUsage(const tairHashObj *o) {
-    size_t size = allocSize(o, sizeof(*o)) + allocSize(o->hash, sizeof(*o->hash));
-    for (int t = 0; t < 2; t++) {
-        if (o->hash->ht[t].table) {
-            size += allocSize(o->hash->ht[t].table, o->hash->ht[t].size * sizeof(*o->hash->ht[t].table));
-        }
-    }
+    size_t size = allocSize(o, sizeof(*o)) + ftMemUsage(&o->hash);
     if (o->key) {
         size += stringMallocSize(o->key);
     }
-
-    m_dictIterator *di = m_dictGetIterator(o->hash);
-    m_dictEntry *de;
-    while ((de = m_dictNext(di)) != NULL) {
-        TairHashVal *val = (TairHashVal *)dictGetVal(de);
-        size += allocSize(de, sizeof(*de)) + stringMallocSize(dictGetKey(de)) + allocSize(val, sizeof(*val)) + stringMallocSize(val->value);
-    }
-    m_dictReleaseIterator(di);
 
     if (o->expire_index) {
         size += allocSize(o->expire_index, sizeof(*o->expire_index));
@@ -3209,26 +3520,23 @@ void *TairHashTypeCopy2(RedisModuleKeyOptCtx *ctx, const void *value) {
     const RedisModuleString *tokey = RedisModule_GetToKeyNameFromOptCtx(ctx);
 
     new->key = RedisModule_CreateStringFromString(NULL, tokey);
-    m_dictExpand(new->hash, dictSize(old->hash));
+    ftExpand(&new->hash, ftSize(&old->hash));
 
-    /* Copy hash. */
-    m_dictIterator *di;
-    m_dictEntry *de;
-    RedisModuleString *field;
-    di = m_dictGetIterator(old->hash);
-    while ((de = m_dictNext(di)) != NULL) {
-        field = RedisModule_CreateStringFromString(NULL, (RedisModuleString *)dictGetKey(de));
-        TairHashVal *oldval = (TairHashVal *)dictGetVal(de);
-        TairHashVal *newval = createTairHashVal();
-        newval->expire = oldval->expire;
-        newval->version = oldval->version;
-        newval->value = RedisModule_CreateStringFromString(NULL, oldval->value);
-        m_dictAdd(new->hash, field, newval);
-        if (newval->expire) {
-            g_expire_algorithm.insert(NULL, to_dbid, NULL, new, field, newval->expire);
+    fieldTableIterator it;
+    TairHashField *f;
+    ftIterInitReadOnly(&it, &old->hash);
+    while ((f = ftIterNext(&it)) != NULL) {
+        TairHashField *copy = fieldCreate(fieldName(f), f->name_len, fieldValue(f), f->value_len);
+        copy->version = f->version;
+        copy->expire = f->expire;
+        ftAdd(&new->hash, copy);
+        if (copy->expire) {
+            RedisModuleString *field = RedisModule_CreateString(NULL, fieldName(f), f->name_len);
+            g_expire_algorithm.insert(NULL, to_dbid, NULL, new, field, copy->expire);
+            RedisModule_FreeString(NULL, field);
         }
     }
-    m_dictReleaseIterator(di);
+    ftIterRelease(&it);
     return new;
 }
 
@@ -3251,30 +3559,25 @@ size_t TairHashTypeEffort(RedisModuleString *key, const void *value) {
 
 void TairHashTypeDigest(RedisModuleDigest *md, void *value) {
     tairHashObj *o = (tairHashObj *)value;
-
-    RedisModuleString *skey;
-
     if (!o) {
         return;
     }
 
-    m_dictIterator *di;
-    m_dictEntry *de;
-
-    if (o->hash) {
-        di = m_dictGetIterator(o->hash);
-        while ((de = m_dictNext(di)) != NULL) {
-            TairHashVal *val = (TairHashVal *)dictGetVal(de);
-            skey = (RedisModuleString *)dictGetKey(de);
-            size_t val_len, skey_len;
-            const char *val_ptr = RedisModule_StringPtrLen(val->value, &val_len);
-            const char *skey_ptr = RedisModule_StringPtrLen(skey, &skey_len);
-            RedisModule_DigestAddStringBuffer(md, (unsigned char *)skey_ptr, skey_len);
-            RedisModule_DigestAddStringBuffer(md, (unsigned char *)val_ptr, val_len);
-            RedisModule_DigestEndSequence(md);
-        }
-        m_dictReleaseIterator(di);
+    /* Everything replication and persistence must reproduce, so DEBUG DIGEST catches a
+     * replica or a reload that diverged in version or TTL too. */
+    fieldTableIterator it;
+    TairHashField *f;
+    ftIterInitReadOnly(&it, &o->hash);
+    while ((f = ftIterNext(&it)) != NULL) {
+        RedisModule_DigestAddStringBuffer(md, (unsigned char *)fieldName(f), f->name_len);
+        RedisModule_DigestAddStringBuffer(md, (unsigned char *)fieldValue(f), f->value_len);
+        RedisModule_DigestAddLongLong(md, f->version);
+        RedisModule_DigestAddLongLong(md, f->expire);
+        RedisModule_DigestEndSequence(md);
     }
+    ftIterRelease(&it);
+
+    RedisModule_DigestEndSequence(md);
 }
 
 int Module_CreateCommands(RedisModuleCtx *ctx) {
@@ -3307,6 +3610,8 @@ int Module_CreateCommands(RedisModuleCtx *ctx) {
     CREATE_WRCMD("exhpexpire", TairHashTypeHpexpire_RedisCommand)
     CREATE_WRCMD("exhpexpireat", TairHashTypeHpexpireAt_RedisCommand)
     CREATE_WRCMD("exhpersist", TairHashTypeHpersist_RedisCommand)
+    CREATE_WRCMD("exhmsetrepl", TairHashTypeHmsetRepl_RedisCommand)
+    CREATE_WRCMD("exhmetarepl", TairHashTypeHmetaRepl_RedisCommand)
 
     /* readonly cmds */
     CREATE_ROCMD("exhget", TairHashTypeHget_RedisCommand)
@@ -3352,11 +3657,66 @@ static int serverDbCount(void) {
     return lo;
 }
 
+/* Module configs (Redis 7.0+) are resolved at load time: the vendored redismodule.h predates them. */
+typedef int (*ConfigGetEnumFunc)(const char *name, void *privdata);
+typedef int (*ConfigSetEnumFunc)(const char *name, int val, void *privdata, RedisModuleString **err);
+typedef int (*ConfigApplyFunc)(RedisModuleCtx *ctx, void *privdata, RedisModuleString **err);
+typedef int (*RegisterEnumConfigFunc)(RedisModuleCtx *ctx, const char *name, int default_val, unsigned int flags, const char **enum_values,
+                                      const int *int_values, int num_enum_vals, ConfigGetEnumFunc getfn, ConfigSetEnumFunc setfn,
+                                      ConfigApplyFunc applyfn, void *privdata);
+typedef int (*LoadConfigsFunc)(RedisModuleCtx *ctx);
+
+static const char *g_replication_format_names[] = {"state", "compat"};
+static const int g_replication_format_values[] = {REPLICATION_FORMAT_STATE, REPLICATION_FORMAT_COMPAT};
+
+static int parseReplicationFormat(RedisModuleString *arg, int *format) {
+    for (size_t i = 0; i < sizeof(g_replication_format_names) / sizeof(g_replication_format_names[0]); i++) {
+        if (!mstrcasecmp(arg, g_replication_format_names[i])) {
+            *format = g_replication_format_values[i];
+            return REDISMODULE_OK;
+        }
+    }
+    return REDISMODULE_ERR;
+}
+
+static int getReplicationFormat(const char *name, void *privdata) {
+    REDISMODULE_NOT_USED(name);
+    REDISMODULE_NOT_USED(privdata);
+    return g_replication_format;
+}
+
+static int setReplicationFormat(const char *name, int val, void *privdata, RedisModuleString **err) {
+    REDISMODULE_NOT_USED(name);
+    REDISMODULE_NOT_USED(privdata);
+    REDISMODULE_NOT_USED(err);
+    g_replication_format = val;
+    return REDISMODULE_OK;
+}
+
+/* On Redis 7.0+ (and Valkey) replication_format is also a module config,
+ * tairhash.replication_format, so CONFIG SET can switch it at runtime: a rolling upgrade
+ * from 1.x runs in compat until every node runs 2.x, then switches to state. */
+static int registerReplicationFormatConfig(RedisModuleCtx *ctx) {
+    RegisterEnumConfigFunc register_enum_config = NULL;
+    LoadConfigsFunc load_configs = NULL;
+    if (RedisModule_GetApi("RedisModule_RegisterEnumConfig", (void **)&register_enum_config) != REDISMODULE_OK || register_enum_config == NULL ||
+        RedisModule_GetApi("RedisModule_LoadConfigs", (void **)&load_configs) != REDISMODULE_OK || load_configs == NULL) {
+        return REDISMODULE_OK;
+    }
+    if (register_enum_config(ctx, "replication_format", g_replication_format, 0, g_replication_format_names, g_replication_format_values,
+                             (int)(sizeof(g_replication_format_names) / sizeof(g_replication_format_names[0])), getReplicationFormat,
+                             setReplicationFormat, NULL, NULL) != REDISMODULE_OK) {
+        RedisModule_Log(ctx, "warning", "Failed to register the replication_format config");
+        return REDISMODULE_ERR;
+    }
+    return load_configs(ctx);
+}
+
 int __attribute__((visibility("default"))) RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
     REDISMODULE_NOT_USED(argv);
     REDISMODULE_NOT_USED(argc);
 
-    if (RedisModule_Init(ctx, "tairhash", 1, REDISMODULE_APIVER_1) == REDISMODULE_ERR)
+    if (RedisModule_Init(ctx, "tairhash", TAIRHASH_MODULE_VERSION, REDISMODULE_APIVER_1) == REDISMODULE_ERR)
         return REDISMODULE_ERR;
 
     if (argc % 2) {
@@ -3373,7 +3733,10 @@ int __attribute__((visibility("default"))) RedisModule_OnLoad(RedisModuleCtx *ct
 
 #if defined(SORT_MODE) || defined(SLAB_MODE)
     if (redis_major_ver < 7) {
-        RedisModule_Log(ctx, "warning", "Redis version (%d.%d.%d) is too old, please upgrade to 7.0.0 or above", redis_major_ver, redis_minor_ver, redis_patch_ver);
+        RedisModule_Log(ctx, "warning",
+                        "Redis version (%d.%d.%d) is too old for the sort and slab expire modes: upgrade to 7.0.0 or above, or build with "
+                        "-DTAIRHASH_EXPIRE_MODE=scan",
+                        redis_major_ver, redis_minor_ver, redis_patch_ver);
         return REDISMODULE_ERR;
     }
 #endif
@@ -3420,6 +3783,11 @@ int __attribute__((visibility("default"))) RedisModule_OnLoad(RedisModuleCtx *ct
                 return REDISMODULE_ERR;
             }
             g_expire_algorithm.keys_per_passive_loop = v;
+        } else if (!mstrcasecmp(argv[ii], "replication_format")) {
+            if (parseReplicationFormat(argv[ii + 1], &g_replication_format) != REDISMODULE_OK) {
+                RedisModule_Log(ctx, "warning", "Invalid argument for replication_format: expected state or compat");
+                return REDISMODULE_ERR;
+            }
         } else {
             RedisModule_Log(ctx, "warning", "Unrecognized option");
             return REDISMODULE_ERR;
@@ -3444,12 +3812,25 @@ int __attribute__((visibility("default"))) RedisModule_OnLoad(RedisModuleCtx *ct
 #endif
     };
 
-    TairHashType = RedisModule_CreateDataType(ctx, "tairhash-", 0, &tm);
+    TairHashType = RedisModule_CreateDataType(ctx, "tairhash-", TAIRHASH_ENCVER, &tm);
     if (TairHashType == NULL)
         return REDISMODULE_ERR;
 
+    ftModuleInit();
     if (RedisModule_GetApi("RedisModule_MallocSizeString", (void **)&g_malloc_size_string) != REDISMODULE_OK) {
         g_malloc_size_string = NULL;
+    }
+    g_layout_str = RedisModule_CreateStringFromLongLong(NULL, FIELD_STATE_LAYOUT);
+    g_zero_str = RedisModule_CreateString(NULL, "0", 1);
+
+    int (*get_context_flags_all)(void) = NULL;
+    if (RedisModule_GetApi("RedisModule_GetContextFlagsAll", (void **)&get_context_flags_all) == REDISMODULE_OK && get_context_flags_all) {
+        int restoring_flags = REDISMODULE_CTX_FLAGS_REPLICATED | REDISMODULE_CTX_FLAGS_LOADING;
+        g_can_identify_restoring = (get_context_flags_all() & restoring_flags) == restoring_flags;
+    }
+
+    if (registerReplicationFormatConfig(ctx) != REDISMODULE_OK) {
+        return REDISMODULE_ERR;
     }
 
     if (REDISMODULE_ERR == Module_CreateCommands(ctx)) {

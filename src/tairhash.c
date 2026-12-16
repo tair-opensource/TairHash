@@ -1158,7 +1158,8 @@ int TairHashTypeHset_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv,
         v[vlen++] = RedisModule_CreateString(ctx, "ABS", 3);
         v[vlen++] = RedisModule_CreateStringFromLongLong(ctx, tair_hash_val->version);
     }
-    if (expire_p) {
+    /* KEEPTTL can leave an expiry even without an explicit TTL argument. */
+    if (tair_hash_val->expire > 0) {
         v[vlen++] = RedisModule_CreateString(ctx, "PXAT", 4);
         v[vlen++] = RedisModule_CreateStringFromLongLong(ctx, tair_hash_val->expire);
     }
@@ -1465,20 +1466,26 @@ int TairHashTypeHpersist_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **a
     }
 
     TairHashVal *tair_hash_val = (TairHashVal *)m_dictFetchValue(tair_hash_obj->hash, argv[2]);
-    if (tair_hash_val == NULL) {
+    if (tair_hash_val == NULL || !tair_hash_val->expire) {
         RedisModule_ReplyWithLongLong(ctx, 0);
         return REDISMODULE_OK;
     }
 
-    if (!tair_hash_val->expire) {
-        RedisModule_ReplyWithLongLong(ctx, 0);
-    } else {
-        int dbid = RedisModule_GetSelectedDb(ctx);
-        g_expire_algorithm.delete(ctx, dbid, argv[1], tair_hash_obj, argv[2], tair_hash_val->expire);
-        tair_hash_val->expire = 0;
-        RedisModule_ReplyWithLongLong(ctx, 1);
+    g_expire_algorithm.delete(ctx, dbid, argv[1], tair_hash_obj, argv[2], tair_hash_val->expire);
+    tair_hash_val->expire = 0;
+    RedisModule_ReplyWithLongLong(ctx, 1);
+
+    /* EXHSET ABS rejects nonpositive versions loaded from older dumps. */
+    if (tair_hash_val->version <= 0) {
+        RedisModule_Replicate(ctx, "EXHPERSIST", "ss", argv[1], argv[2]);
+        return REDISMODULE_OK;
     }
 
+    /* Older servers can expire the field during replay. Restore it by value so replication
+     * never shares the hash's string with the lazyfree thread. */
+    size_t len;
+    const char *value = RedisModule_StringPtrLen(tair_hash_val->value, &len);
+    RedisModule_Replicate(ctx, "EXHSET", "ssbcl", argv[1], argv[2], value, len, "abs", tair_hash_val->version);
     return REDISMODULE_OK;
 }
 
@@ -1816,9 +1823,9 @@ int TairHashTypeHincrBy_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **ar
     /* The value is replicated by content, not as the hash's own string: replication holds its
      * arguments until the outermost command returns, and a later command of a transaction can
      * free the hash on the lazyfree thread before that. */
-    if (milliseconds > 0) {
+    if (tair_hash_val->expire > 0) {
         RedisModule_Replicate(ctx, "EXHSET", "sslclcl", argv[1], argv[2], cur_val, "abs",
-                              tair_hash_val->version, "pxat", (milliseconds + RedisModule_Milliseconds()));
+                              tair_hash_val->version, "pxat", tair_hash_val->expire);
     } else {
         RedisModule_Replicate(ctx, "EXHSET", "sslcl", argv[1], argv[2], cur_val, "abs", tair_hash_val->version);
     }
@@ -2063,9 +2070,9 @@ int TairHashTypeHincrByFloat_RedisCommand(RedisModuleCtx *ctx, RedisModuleString
     }
 
     /* By content, as in EXHINCRBY. */
-    if (milliseconds > 0) {
+    if (tair_hash_val->expire > 0) {
         RedisModule_Replicate(ctx, "EXHSET", "ssbclcl", argv[1], argv[2], dbuf, (size_t)dlen, "abs", tair_hash_val->version, "pxat",
-                              (milliseconds + RedisModule_Milliseconds()));
+                              tair_hash_val->expire);
     } else {
         RedisModule_Replicate(ctx, "EXHSET", "ssbcl", argv[1], argv[2], dbuf, (size_t)dlen, "abs", tair_hash_val->version);
     }
